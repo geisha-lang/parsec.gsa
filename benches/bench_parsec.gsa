@@ -1,0 +1,183 @@
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.str.{intToStr, parseInt64, parseFloat}
+use std.char.{isDigitByte}
+use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
+use std.json.{parse as jsonParse}
+use std.control.{(<$>)}
+use std.bench.{bench, blackBox}
+use parsec.{
+    Parser, ParseState, mkParser, stateSrc, stateLen, statePos, stateSetPos, stateFail,
+    parse, failP, pair, between, fix,
+    sepBy, sepByVec, chainl1, byteTable,
+    skipByte, skipTag, skipSpaces, lexeme,
+    decInt, quotedString,
+    (<|>), (<*), (*>), (<$)
+}
+
+def scanDigits(src: String, n: Int, i: Int): Int =
+    if (i < n && isDigitByte(strByteAt(src, i))) scanDigits(src, n, i + 1)
+    else i
+
+def jsonNumberP(): Parser Value = mkParser((st: ParseState) -> {
+    let src = stateSrc(st);
+    let n = stateLen(st);
+    let start = statePos(st);
+    let i0 = if (start < n && strByteAt(src, start) == 45) start + 1 else start;
+    let i1 = scanDigits(src, n, i0);
+    if (i1 == i0) {
+        stateFail(st, "JSON number")
+    } else {
+        let hasDot = i1 < n && strByteAt(src, i1) == 46;
+        let i2 = if (hasDot) scanDigits(src, n, i1 + 1) else i1;
+        let hasExp = i2 < n && (strByteAt(src, i2) == 101 || strByteAt(src, i2) == 69);
+        let i3 = if (hasExp) {
+            let e0 = i2 + 1;
+            let e1 = if (e0 < n && (strByteAt(src, e0) == 43 || strByteAt(src, e0) == 45)) e0 + 1 else e0;
+            scanDigits(src, n, e1)
+        } else i2;
+        stateSetPos(st, i3);
+        let slice = ptrSliceFromStr(src, start, i3 - start);
+        if (!hasDot && !hasExp) {
+            match parseInt64(slice) {
+                Ok(v) -> Some(VInt(v)),
+                Err(_) -> match parseFloat(slice) {
+                    Ok(f) -> Some(VFloat(f)),
+                    Err(_) -> stateFail(st, "JSON number"),
+                },
+            }
+        } else {
+            match parseFloat(slice) {
+                Ok(f) -> Some(VFloat(f)),
+                Err(_) -> stateFail(st, "JSON number"),
+            }
+        }
+    }
+})
+
+def buildJsonParser(): Parser Value = {
+    let ws = skipSpaces();
+    let comma = lexeme(skipByte(44));
+    let colon = lexeme(skipByte(58));
+    let lbrack = lexeme(skipByte(91));
+    let rbrack = lexeme(skipByte(93));
+    let lbrace = lexeme(skipByte(123));
+    let rbrace = lexeme(skipByte(125));
+    let nullP = lexeme(VNull <$ skipTag("null"));
+    let trueP = lexeme(VBool(true) <$ skipTag("true"));
+    let falseP = lexeme(VBool(false) <$ skipTag("false"));
+    let strP = lexeme(VStr <$> quotedString());
+    let numP = lexeme(jsonNumberP());
+
+    let valP = fix((selfVal) -> {
+        let arrP = VArr <$> between(lbrack, rbrack, sepBy(selfVal, comma));
+        let kvP = pair(lexeme(quotedString()) <* colon, selfVal);
+        let objP = VObj <$> between(lbrace, rbrace, sepBy(kvP, comma));
+        byteTable(failP("JSON value"), [
+            (123, objP),
+            (91, arrP),
+            (34, strP),
+            (116, trueP),
+            (102, falseP),
+            (110, nullP),
+            (45, numP),
+            (48, numP), (49, numP), (50, numP), (51, numP), (52, numP),
+            (53, numP), (54, numP), (55, numP), (56, numP), (57, numP),
+        ])
+    });
+    ws *> valP
+}
+
+def buildExprParser(): Parser Int = {
+    let ws = skipSpaces();
+    let lparen = lexeme(skipByte(40));
+    let rparen = lexeme(skipByte(41));
+    let addOp = (((a: Int, b: Int) -> a + b) <$ lexeme(skipByte(43)))
+        <|> (((a: Int, b: Int) -> a - b) <$ lexeme(skipByte(45)));
+    let mulOp = (((a: Int, b: Int) -> a * b) <$ lexeme(skipByte(42)))
+        <|> (((a: Int, b: Int) -> a / b) <$ lexeme(skipByte(47)));
+    let exprP = fix((selfExpr) -> {
+        let atom = lexeme(decInt()) <|> between(lparen, rparen, selfExpr);
+        let term = chainl1(atom, mulOp);
+        chainl1(term, addOp)
+    });
+    ws *> exprP
+}
+
+def makeJsonPayload(n: Int): String = {
+    let buf = bufNew();
+    bufPushStr(buf, "{\"users\":[");
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        if (idx > 0) bufPushStr(buf, ",") else ();
+        bufPushStr(buf, "{\"id\":");
+        bufPushStr(buf, intToStr(idx));
+        bufPushStr(buf, ",\"name\":\"user_");
+        bufPushStr(buf, intToStr(idx));
+        bufPushStr(buf, "\",\"active\":");
+        bufPushStr(buf, if (idx % 2 == 0) "true" else "false");
+        bufPushStr(buf, ",\"score\":");
+        bufPushStr(buf, intToStr(idx * 17 + 3));
+        bufPushStr(buf, ".5,\"tags\":[\"alpha\",\"beta\",\"gamma\"]}");
+        cellSet(i, idx + 1)
+    };
+    bufPushStr(buf, "],\"count\":");
+    bufPushStr(buf, intToStr(n));
+    bufPushStr(buf, ",\"meta\":null}");
+    bufToString(buf)
+}
+
+def makeStrArray(n: Int): String = {
+    let buf = bufNew();
+    bufPushStr(buf, "[");
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        if (idx > 0) bufPushStr(buf, ",") else ();
+        bufPushStr(buf, "\"item_");
+        bufPushStr(buf, intToStr(idx));
+        bufPushStr(buf, "\"");
+        cellSet(i, idx + 1)
+    };
+    bufPushStr(buf, "]");
+    bufToString(buf)
+}
+
+def main(): Void = {
+    let strArr = makeStrArray(1000);
+    let pArrList = between(skipByte(91), skipByte(93), sepBy(quotedString(), skipByte(44)));
+    let pArrVec = between(skipByte(91), skipByte(93), sepByVec(quotedString(), skipByte(44)));
+    let _ = bench("std.json 1000 strs", () -> {
+        let _ = blackBox(jsonParse(blackBox(strArr)));
+        ()
+    });
+    let _ = bench("parsec sepBy (List) 1000 strs", () -> {
+        let _ = blackBox(parse(pArrList, blackBox(strArr)));
+        ()
+    });
+    let _ = bench("parsec sepByVec (Vec) 1000 strs", () -> {
+        let _ = blackBox(parse(pArrVec, blackBox(strArr)));
+        ()
+    });
+
+    let payload = makeJsonPayload(200);
+    let jp = buildJsonParser();
+    let _ = bench("std.json nested 17.8KB", () -> {
+        let _ = blackBox(jsonParse(blackBox(payload)));
+        ()
+    });
+    let _ = bench("parsec JSON nested 17.8KB", () -> {
+        let _ = blackBox(parse(jp, blackBox(payload)));
+        ()
+    });
+
+    let ep = buildExprParser();
+    let exprStr = "1 + 2 * 3 + (4 + 5) * (6 - 2) + 100 / 5 - 7 * 3 + (8 + 9 * 10)";
+    let _ = bench("parsec expr (chainl1 + fix)", () -> {
+        let _ = blackBox(parse(ep, blackBox(exprStr)));
+        ()
+    });
+    ()
+}
