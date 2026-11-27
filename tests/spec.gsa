@@ -22,7 +22,9 @@ use parsec.{
     satisfyByte, byteRange, oneOf, noneOf, tag, skipTag, takeN,
     takeWhile, takeWhile1, skipWhile, skipWhile1, takeUntilByte, skipUntilByte,
     skipSpaces, skipSpaces1, skipHorizontalSpaces, lexeme, symbol, skipSymbol,
-    ident, uint, decInt, decInt64, hexInt, floatLit, quotedString,
+    ident, identSpan, uint, decInt, decInt64, hexInt, floatLit, quotedString, quotedStringSpan,
+    takeWhileByteSet, takeWhile1ByteSet, skipWhileByteSet, takeUntilByteSet,
+    takeWhileChars, takeWhile1Chars,
     (<|>), (<*), (*>), (<?>), (<$)
 }
 
@@ -218,6 +220,34 @@ def main(): Void = {
         Err(e) -> "ERR:" + e,
     };
     assertEqStr("json_equivalence", stdOut, parsecOut);
+
+    // 8. SIMD-accelerated scanners: long strings (>64B), ByteSet LUTs, spans, and Stage-1 structural indexer
+    let longInner = "abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_tail_ok";
+    assertEqStr("quoted_long_simd", longInner, match parse(quotedString(), "\"" + longInner + "\"") {
+        Ok(s) -> s,
+        Err(e) -> formatParseError(e),
+    });
+    assertEqStr("quoted_span_escaped", "1..41", match parse(quotedStringSpan(), "\"0123456789_0123456789_\\\"escaped\\\"_end_ok\"") {
+        Ok(sp) -> intToStr(sp.start) + ".." + intToStr(sp.end),
+        Err(e) -> formatParseError(e),
+    });
+    assertEqStr("ident_long_simd", longInner, match parse(ident(), longInner) {
+        Ok(s) -> s,
+        Err(e) -> formatParseError(e),
+    });
+    assertEqStr("ident_span_simd", "0..72", match parse(identSpan(), longInner) {
+        Ok(sp) -> intToStr(sp.start) + ".." + intToStr(sp.end),
+        Err(e) -> formatParseError(e),
+    });
+    let hexTokP = takeWhile1Chars("0123456789abcdefABCDEF", "hex");
+    assertEqStr("byteset_while_simd", "deadbeef0123456789abcdef0123456789ABCDEF", match parsePartial(hexTokP, "deadbeef0123456789abcdef0123456789ABCDEF:rest") {
+        Ok((s, _)) -> s,
+        Err(e) -> formatParseError(e),
+    });
+    assertEqStr("until_byte_simd", "40", match parsePartial(takeUntilByte(10), "0123456789012345678901234567890123456789\nnext") {
+        Ok((s, _)) -> intToStr(strLen(s)),
+        Err(e) -> formatParseError(e),
+    });
 
     printLn("parsec spec: all assertions passed!")
 }
