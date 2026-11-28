@@ -8,10 +8,11 @@ use std.char.{isDigitByte, isIdentStartByte}
 use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
 use std.json.{parse as jsonParse, stringify as jsonStringify}
 use parsec.{
-    Parser, ByteParser, TokParser, ByteCursor, TokEntry, TokCursor,
+    Cursor, Parser, ByteParser, TokParser, ByteCursor, TokEntry, TokCursor,
     Span, Spanned, ParseFail, ParseError, CursorCtx, InfixInfo,
     spanNew, spanFile, unionSpan,
-    curSave, curRestore, curOffset,
+    curSave, curRestore, curMoved, curOffset, curLastEnd, curHadNewline, curAtEnd, curAdvanceOne, curCtx, curDescribeAt,
+    ctxFailAt, ctxFailSpan,
     newByteCursor, newTokCursor, newTokCursorLazy, finishErrorFor,
     byteSrc, byteLen, bytePos, byteSetPos, bytePeek, byteFail,
     eatChar, eatTag, eatSymbol, expectSymbol, lex,
@@ -39,6 +40,23 @@ use parsec.{
     ident, identSpan, uint, decInt, decInt64, hexInt, floatLit, quotedString, quotedStringSpan,
     takeWhileByteSet, takeWhile1ByteSet, skipWhileByteSet, takeUntilByteSet,
     takeWhileChars, takeWhile1Chars
+}
+
+data CustomSpecInput {
+    CustomSpecInput { inner: ByteCursor },
+}
+
+instance Cursor CustomSpecInput (Int, Bool) {
+    def curSave(c: CustomSpecInput): (Int, Bool) = curSave(c.inner)
+    def curRestore(c: CustomSpecInput, snap: (Int, Bool)): Void = curRestore(c.inner, snap)
+    def curMoved(c: CustomSpecInput, snap: (Int, Bool)): Bool = curMoved(c.inner, snap)
+    def curOffset(c: CustomSpecInput): Int = curOffset(c.inner)
+    def curLastEnd(c: CustomSpecInput): Int = curLastEnd(c.inner)
+    def curHadNewline(c: CustomSpecInput): Bool = curHadNewline(c.inner)
+    def curAtEnd(c: CustomSpecInput): Bool = curAtEnd(c.inner)
+    def curAdvanceOne(c: CustomSpecInput): Void = curAdvanceOne(c.inner)
+    def curCtx(c: CustomSpecInput): Cell CursorCtx = curCtx(c.inner)
+    def curDescribeAt(c: CustomSpecInput, off: Int): (Int, String, String, String) = curDescribeAt(c.inner, off)
 }
 
 def assertEqStr(name: String, expected: String, actual: String): Void =
@@ -1129,6 +1147,91 @@ def main(): Void = {
     let _ = bumpTok(lazyCur);
     let _ = bumpTok(lazyCur);
     assertEqStr("lazy_tok_cursor_reads", "8:4", intToStr(curOffset(lazyCur)) + ":" + intToStr(cellGet(lazyReads)));
+
+    // (k) v0.2.5 regression checks:
+    //     1. 4-field `ByteCursor`, 8-field `TokCursor`, and 10-method `Cursor` instance compatibility
+    //     2. Raw `(idx, lastEnd, pushed)` snapshot values, A/B branch `curMoved`, 2047+ push loops, and `count >= 1048576` lazy streams
+    //     3. Low-level `ctxFailSpan` & `ctxFailAt` explicit-end synchronization
+    let rawOrigin = newByteCursor("x", "f", 1);
+    let rawByteCur = ByteCursor { src: "x", len: 1, pos: cellNew(0), ctx: rawOrigin.ctx };
+    assertEqStr("v021_byte_ctor_4fields", "0", intToStr(curOffset(rawByteCur)));
+
+    let rawTokArr = arrayFreeze(arrayNew(1, TokEntry { kind: "word", span: spanNew(0, 4), hadNewline: false }));
+    let rawTokCur = TokCursor {
+        src: "word",
+        tokens: rawTokArr,
+        count: 1,
+        idx: cellNew(0),
+        lastEnd: cellNew(0),
+        pushed: cellNew(Nil),
+        ctx: newByteCursor("word", "file", 1).ctx,
+        describeTok: (x: String) -> x,
+    };
+    let _ = bumpTok(rawTokCur);
+    assertEqStr("v021_tok_ctor_8fields", "4", intToStr(curLastEnd(rawTokCur)));
+
+    let wrapCur = CustomSpecInput { inner: newByteCursor("word", "file", 1) };
+    let _: Result Int ParseFail = fail("identifier")(wrapCur);
+    assertEqStr("v021_custom_cursor_10methods", "identifier", finishErrorFor(wrapCur).expected);
+
+    let abCur = newTokCursor("x", arrayFreeze(arrayNew(1, TokEntry { kind: "x", span: spanNew(0, 1), hadNewline: false })), "f", 1, (x: String) -> x);
+    let _ = bumpTok(abCur);
+    let abBase = curSave(abCur);
+    pushToken(abCur, TokEntry { kind: "A", span: spanNew(0, 1), hadNewline: false });
+    let abLeft = curSave(abCur);
+    let (abSnapIdx, _, _) = abLeft;
+    assertEqStr("snap_raw_idx_unpacked", "1:1", intToStr(cellGet(abCur.idx)) + ":" + intToStr(abSnapIdx));
+    curRestore(abCur, abBase);
+    pushToken(abCur, TokEntry { kind: "B", span: spanNew(0, 1), hadNewline: false });
+    assertEqStr("snap_branch_ab_moved", "true", if (curMoved(abCur, abLeft)) "true" else "false");
+    curRestore(abCur, abLeft);
+    assertEqStr("snap_branch_restore_a", "true", if (atTok(abCur, "A")) "true" else "false");
+
+    let loopCur = newTokCursor("x", arrayFreeze(arrayNew(1, TokEntry { kind: "x", span: spanNew(0, 1), hadNewline: false })), "f", 1, (x: String) -> x);
+    let _ = bumpTok(loopCur);
+    pushToken(loopCur, TokEntry { kind: "before", span: spanNew(0, 1), hadNewline: false });
+    let loopSaved = curSave(loopCur);
+    let loopI = cellNew(0);
+    while (cellGet(loopI) < 2047) {
+        let _ = bumpTok(loopCur);
+        pushToken(loopCur, TokEntry { kind: "after", span: spanNew(0, 1), hadNewline: false });
+        cellSet(loopI, cellGet(loopI) + 1)
+    };
+    assertEqStr("snap_2047_no_wrap", "true:true", (if (atTok(loopCur, "after")) "true" else "false") + ":" + (if (curMoved(loopCur, loopSaved)) "true" else "false"));
+
+    let bigLazyCur = newTokCursorLazy(
+        "",
+        1048576,
+        1048576,
+        (i: Int) -> TokEntry { kind: if (i == 0) "A" else "stop", span: spanNew(i, i + 1), hadNewline: false },
+        "f",
+        1,
+        (x: String) -> x
+    );
+    let _ = bumpTok(bigLazyCur);
+    pushToken(bigLazyCur, TokEntry { kind: "A", span: spanNew(0, 1), hadNewline: false });
+    let bigStep = (q: TokCursor String) ->
+        if (atTok(q, "stop")) fail("A or B")(q)
+        else {
+            let e = bumpTok(q)?;
+            if (e.kind == "A") pushToken(q, TokEntry { kind: "B", span: spanNew(0, 1), hadNewline: false }) else ();
+            Ok(e.kind)
+        };
+    match many(bigStep)(bigLazyCur) {
+        Ok(xs) -> assertEqStr("lazy_1048576_many", "2:stop", intToStr(listLen(xs)) + ":" + (if (atTok(bigLazyCur, "B")) "B" else "stop")),
+        Err(_) -> assertEqStr("lazy_1048576_many", "2:stop", "err"),
+    };
+
+    let lowSpanCur = newByteCursor("word", "x", 1);
+    let _: Result Int ParseFail = ctxFailSpan(lowSpanCur.ctx, 0, 4, "word", "");
+    let lowSpanErr = finishErrorFor(lowSpanCur);
+    assertEqStr("ctxFailSpan_direct", "word:0:4:word", lowSpanErr.expected + ":" + intToStr(lowSpanErr.offset) + ":" + intToStr(lowSpanErr.endOffset) + ":" + lowSpanErr.nearText);
+
+    let mixSpanCur = newByteCursor("word", "x", 1);
+    let _: Result Int ParseFail = failSpan(mixSpanCur, spanFile(1, 0, 4), "first", "");
+    let _: Result Int ParseFail = ctxFailAt(mixSpanCur.ctx, 1, "next", "");
+    let mixSpanErr = finishErrorFor(mixSpanCur);
+    assertEqStr("ctxFailAt_clears_span", "next:1:2:ord", mixSpanErr.expected + ":" + intToStr(mixSpanErr.offset) + ":" + intToStr(mixSpanErr.endOffset) + ":" + mixSpanErr.nearText);
 
     printLn("parsec v0.2 spec: all assertions passed!")
 }
