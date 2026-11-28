@@ -1406,5 +1406,19 @@ def main(): Void = {
     assertEqStr("scoped_short_hinted_vs_long_bare", "two decimal digits:0:2:1Z:use only digits", runSc(backtrack(scDigits) <|> scBare4));
     assertEqStr("scoped_long_bare_vs_rhs_withHint_wins_coherent", "prefix:0:2:1Z:use two hex digits", runSc(backtrack(scBare4) <|> withHint(hrB, "use two hex digits")));
 
+    //     4. Unrecorded `Err(ParseFail(off))` & `label(peek(...), ...)` synthesize candidate at `off` across wrappers, `cut`, and `recover`
+    let nakedByte: ByteParser Int = (q: ByteCursor) -> Err(ParseFail(curOffset(q)));
+    let localNaked: ByteParser Int = (q: ByteCursor) -> expect(q, nakedByte, "digit", "use 0-9");
+    let prevCmd: ByteParser Int = (q: ByteCursor) -> failSpan(q, spanFile(0, 0, 2), "command", "use command");
+    let runRaw = (p: ByteParser Int) -> match parseNamed(p, "f", "a!") {
+        Ok(_) -> "ok",
+        Err(e) -> e.expected + ":" + intToStr(e.offset) + ":" + intToStr(e.endOffset) + ":" + e.nearText + ":" + e.hint,
+    };
+    assertEqStr("raw_peek_label", "digit:0:1:a!:", runRaw(value(1, label(peek(char('9')), "digit"))));
+    assertEqStr("raw_fresh_expect", "digit:0:1:a!:use 0-9", runRaw(localNaked));
+    assertEqStr("raw_after_a_expect", "digit:1:2:!:use 0-9", runRaw(preceded(skipChar('a'), localNaked)));
+    assertEqStr("raw_committed_rhs_expect", "digit:1:2:!:use 0-9", runRaw(backtrack(prevCmd) <|> preceded(skipChar('a'), cut(localNaked))));
+    assertEqStr("raw_committed_rhs_unwrapped", "valid input:1:2:!:", runRaw(backtrack(prevCmd) <|> preceded(skipChar('a'), cut(nakedByte))));
+
     printLn("parsec v0.3 spec: all assertions passed!")
 }

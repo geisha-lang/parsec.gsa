@@ -14,8 +14,8 @@ use std.simd.{
     SimdByteSet, byteSetFromStr, byteSetContains, matchByteSet16, matchByteSet32
 }
 use parsec.core.{
-    Span, ParseFail, ParseError, CursorCtx, Cursor, Parser, TokEntry,
-    newCursorCtx, ctxSetNl, curFailAt,
+    Span, ParseFail, ParseError, CursorAux, AuxNil, AuxState, CursorCtx, Cursor, Parser, TokEntry,
+    newCursorCtx, ctxSetNl, ctxErrEnd, ctxFurthestEnd, ctxDiagsRev, curFailAt,
     describeFoundByte, extractNearByte, finishErrorFor, drainDiags
 }
 
@@ -74,6 +74,46 @@ pub def newByteCursor(src: String, source: String, fileId: Int): ByteCursor = By
     ctx: newCursorCtx(source, fileId),
 }
 
+def makeByteAux(errEnd: Int, furthestEnd: Int, diagsRev: List ParseError): CursorAux =
+    if (errEnd < 0 && furthestEnd < 0) {
+        match diagsRev {
+            Nil -> AuxNil,
+            _ -> AuxState(-1, -1, diagsRev, AuxNil),
+        }
+    } else AuxState(errEnd, furthestEnd, diagsRev, AuxNil)
+
+def syncBareByteFail(s: ByteCursor, fail: ParseFail): Void = {
+    let ParseFail(rawOff) = fail;
+    let off = if (rawOff < 0) 0 else rawOff;
+    let m = cellGet(s.ctx);
+    let errEnd = ctxErrEnd(m);
+    let furthestEnd = ctxFurthestEnd(m);
+    let diagsRev = ctxDiagsRev(m);
+    let noErrRecorded =
+        m.errPos < 0
+        || (m.furthestPos < 0 && m.errPos == 0 && m.errExpected == "valid input" && strLen(m.errHint) == 0 && errEnd < 0);
+    let nextErrPos = if (noErrRecorded) off else m.errPos;
+    let nextErrExp = if (noErrRecorded) "valid input" else m.errExpected;
+    let nextErrHint = if (noErrRecorded) "" else m.errHint;
+    let nextErrEnd = if (noErrRecorded) -1 else errEnd;
+    let promoteF = m.furthestPos < 0 || (noErrRecorded && off > m.furthestPos);
+    if (noErrRecorded || promoteF) {
+        cellSet(s.ctx, CursorCtx {
+            fileId: m.fileId,
+            committed: m.committed,
+            nl: m.nl,
+            errPos: nextErrPos,
+            furthestPos: if (promoteF) off else m.furthestPos,
+            sourceName: m.sourceName,
+            errExpected: nextErrExp,
+            errHint: nextErrHint,
+            furthestExpected: if (promoteF) "valid input" else m.furthestExpected,
+            furthestHint: if (promoteF) "" else m.furthestHint,
+            aux: makeByteAux(nextErrEnd, if (promoteF) -1 else furthestEnd, diagsRev),
+        })
+    } else ()
+}
+
 pub def parseNamed(p: ByteParser a, source: String, src: String): Result a ParseError = {
     let s = newByteCursor(src, source, 0);
     match p(s) {
@@ -84,7 +124,10 @@ pub def parseNamed(p: ByteParser a, source: String, src: String): Result a Parse
                 Err(finishErrorFor(s))
             }
         },
-        Err(_) -> Err(finishErrorFor(s)),
+        Err(e) -> {
+            syncBareByteFail(s, e);
+            Err(finishErrorFor(s))
+        },
     }
 }
 
@@ -97,7 +140,10 @@ pub def parsePartial(p: ByteParser a, src: String): Result (a, Int) ParseError =
     let s = newByteCursor(src, "<input>", 0);
     match p(s) {
         Ok(v) -> Ok((v, cellGet(s.pos))),
-        Err(_) -> Err(finishErrorFor(s)),
+        Err(e) -> {
+            syncBareByteFail(s, e);
+            Err(finishErrorFor(s))
+        },
     }
 }
 
@@ -113,7 +159,8 @@ pub def parseRecovering(p: ByteParser a, source: String, src: String): (Option a
             } else ();
             (Some(v), errs)
         },
-        Err(_) -> {
+        Err(e) -> {
+            syncBareByteFail(s, e);
             let errs = drainDiags(s);
             vecPush(errs, finishErrorFor(s));
             (None, errs)
