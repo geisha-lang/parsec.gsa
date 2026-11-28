@@ -249,5 +249,33 @@ def main(): Void = {
         Err(e) -> formatParseError(e),
     });
 
+    // 9. Clinger IEEE-754 exact register fast-path & slow-path equivalence against std.str.parseFloat
+    let floatCases = [
+        "0", "-0", "0.0", "-0.0", "0e100", "-0.0e-50",
+        "3.141592653589793", "-123456.789", "3403.5", "1.5e10", "2.5e-8", "9.99e+21",
+        "9007199254740991", "9007199254740991.0", "9007199254740992.0", "90071992547410000.0",
+        "0.1234567890123456789012345", "1.7976931348623157e308", "5e-324"
+    ];
+    let checkFloats = cellNew(floatCases);
+    while (match cellGet(checkFloats) { Nil -> false, _ -> true }) {
+        match cellGet(checkFloats) {
+            Cons(raw, rest) -> {
+                let gotBits = match parse(floatLit(), raw) {
+                    Ok(f) -> i64ToStr(floatToBits64(f)),
+                    Err(e) -> "ERR:" + formatParseError(e),
+                };
+                let expBits = match parseFloat(raw) {
+                    Ok(f) -> i64ToStr(floatToBits64(f)),
+                    Err(e) -> "ERR:" + e,
+                };
+                assertEqStr("floatLit_bits[" + raw + "]", expBits, gotBits);
+                cellSet(checkFloats, rest)
+            },
+            Nil -> (),
+        }
+    };
+    assertEqStr("floatLit_reject_dot", "rej", match parse(floatLit(), "12.") { Ok(_) -> "ok", Err(_) -> "rej" });
+    assertEqStr("floatLit_reject_exp", "rej", match parse(floatLit(), "12e+") { Ok(_) -> "ok", Err(_) -> "rej" });
+
     printLn("parsec spec: all assertions passed!")
 }
