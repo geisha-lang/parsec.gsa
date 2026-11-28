@@ -381,7 +381,8 @@ def findLineEndLoop(src: String, len: Int, i: Int): Int =
         else findLineEndLoop(src, len, i + 1)
     }
 
-def finishErrorFor(s: s): ParseError = {
+/// Materialize a `ParseError` from the cursor's current or furthest failure state.
+pub def finishErrorFor(s: s): ParseError = {
     let m = cellGet(curCtx(s));
     let useErr = m.committed || m.furthestPos < 0;
     let rawOff = if (useErr) m.errPos else m.furthestPos;
@@ -518,7 +519,7 @@ def bsearchTokAt(tokens: ImmArray (TokEntry t), lo: Int, hi: Int, offset: Int): 
         else bsearchTokAt(tokens, lo, mid - 1, offset)
     }
 
-pub instance Cursor (TokCursor t) (Int, Int, List (TokEntry t)) {
+pub instance Cursor (TokCursor t)(Int, Int, List (TokEntry t)) {
     def curSave(s: TokCursor t): (Int, Int, List (TokEntry t)) =
         (cellGet(s.idx), cellGet(s.lastEnd), cellGet(s.pushed))
     def curRestore(s: TokCursor t, snap: (Int, Int, List (TokEntry t))): Void = {
@@ -549,7 +550,7 @@ pub instance Cursor (TokCursor t) (Int, Int, List (TokEntry t)) {
             if (i < s.count) {
                 let e: TokEntry t = immArrayGet(s.tokens, i);
                 e.hadNewline
-            } else false
+            } else true
         },
     }
     def curAtEnd(s: TokCursor t): Bool = match cellGet(s.pushed) {
@@ -762,6 +763,10 @@ pub def fail(expected: String): Parser s a =
 /// Fail at the current cursor offset expecting `expected` with diagnostic `hint`.
 pub def failHint(expected: String, hint: String): Parser s a =
     (s: s) -> ctxFailAt(curCtx(s), curOffset(s), expected, hint)
+
+/// Direct-style failure at an explicit byte `offset` with `expected` and optional `hint`.
+pub def failAt(s: s, offset: Int, expected: String, hint: String): Result a ParseFail =
+    ctxFailAt(curCtx(s), offset, expected, hint)
 
 /// Transform the output of `p` with `f`.
 pub def map(p: Parser s a, f: a -> b): Parser s b =
@@ -983,15 +988,15 @@ pub def optOr(p: Parser s a, fallback: a): Parser s a =
         }
     }
 
-/// Positive lookahead: run `p` without advancing the cursor.
+/// Positive lookahead: run `p` without advancing the cursor or polluting diagnostics.
 pub def peek(p: Parser s a): Parser s a =
     (s: s) -> {
         let snap = curSave(s);
         let ctxCell = curCtx(s);
-        let savedCommitted = ctxIsCommitted(ctxCell);
+        let savedCtx = cellGet(ctxCell);
         let res = p(s);
         curRestore(s, snap);
-        ctxSetCommitted(ctxCell, savedCommitted);
+        cellSet(ctxCell, savedCtx);
         res
     }
 
@@ -1017,14 +1022,14 @@ pub def hadNewline(s: s): Bool =
 /// Require that no `\n` occurred before `p` (disambiguates `f(x)\n(y)` postfix calls).
 pub def sameLine(p: Parser s a, expected: String): Parser s a =
     (s: s) ->
-        if (curHadNewline(s)) ctxFailAt(curCtx(s), curOffset(s), expected, "")
-        else p(s)
+    if (curHadNewline(s)) ctxFailAt(curCtx(s), curOffset(s), expected, "")
+    else p(s)
 
 /// Require that a `\n` occurred before `p` (or cursor is at EOF), for newline-delimited items.
 pub def requireNewline(p: Parser s a, expected: String): Parser s a =
     (s: s) ->
-        if (curHadNewline(s) || curAtEnd(s)) p(s)
-        else ctxFailAt(curCtx(s), curOffset(s), expected, "")
+    if (curHadNewline(s) || curAtEnd(s)) p(s)
+    else ctxFailAt(curCtx(s), curOffset(s), expected, "")
 
 /// Record the byte offset where the next token/byte starts (pair with `spanFrom(s, start)`).
 pub def mark(s: s): Int =
@@ -1457,9 +1462,20 @@ pub def sepBy1Vec(p: Parser s a, sep: Parser s sepT): Parser s (Vec a) =
     }
 
 /// Parse zero or more `p` separated by and optionally terminated by `sep` into a `Vec a`.
+/// Only consumes a trailing `sep` when at least one item matched (so `[,]` is rejected).
 pub def sepEndByVec(p: Parser s a, sep: Parser s sepT): Parser s (Vec a) =
     (s: s) -> {
         let out = sepByVec(p, sep)(s)?;
+        if (vecLen(out) > 0) {
+            let _ = opt(sep)(s)?;
+            Ok(out)
+        } else Ok(out)
+    }
+
+/// Parse one or more `p` separated by and optionally terminated by `sep` into a `Vec a`.
+pub def sepEndBy1Vec(p: Parser s a, sep: Parser s sepT): Parser s (Vec a) =
+    (s: s) -> {
+        let out = sepBy1Vec(p, sep)(s)?;
         let _ = opt(sep)(s)?;
         Ok(out)
     }
@@ -1527,9 +1543,23 @@ pub def sepBy1(p: Parser s a, sep: Parser s sepT): Parser s (List a) =
     }
 
 /// Parse zero or more `p` separated by and optionally terminated by `sep` into a `List a`.
+/// Only consumes a trailing `sep` when at least one item matched (so `[,]` is rejected).
 pub def sepEndBy(p: Parser s a, sep: Parser s sepT): Parser s (List a) =
     (s: s) -> {
         let out = sepBy(p, sep)(s)?;
+        match out {
+            Nil -> Ok(Nil),
+            Cons(_, _) -> {
+                let _ = opt(sep)(s)?;
+                Ok(out)
+            },
+        }
+    }
+
+/// Parse one or more `p` separated by and optionally terminated by `sep` into a `List a`.
+pub def sepEndBy1(p: Parser s a, sep: Parser s sepT): Parser s (List a) =
+    (s: s) -> {
+        let out = sepBy1(p, sep)(s)?;
         let _ = opt(sep)(s)?;
         Ok(out)
     }
@@ -1779,11 +1809,12 @@ def prattInfixLoop(
                 cellSet(ctxCell, savedCtx);
                 Ok(lhs)
             } else {
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                ctxSetCommitted(ctxCell, true);
                 let nextMin = if (info.rightAssoc) info.prec else info.prec + 1;
                 let rhs0 = prefix(s)?;
-                let rhsPost = prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, rhs0)?;
-                let rhs = prattInfixLoop(s, nextMin, prefix, postfixStep, infixOp, combine, ctxCell, savedCommitted, rhsPost)?;
+                let rhsPost = prattPostfixLoop(s, postfixStep, ctxCell, true, rhs0)?;
+                let rhs = prattInfixLoop(s, nextMin, prefix, postfixStep, infixOp, combine, ctxCell, true, rhsPost)?;
+                ctxSetCommitted(ctxCell, savedCommitted);
                 let nextLhs = combine(lhs, info.op, rhs);
                 prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, savedCommitted, nextLhs)
             }
@@ -1833,6 +1864,18 @@ pub def prattInfix(
 ): Parser s e =
     (s: s) -> prattRun(s, 1, prefix, (_: s, _: e) -> Ok(None), infixOp, combine)
 
+/// Postfix chain parser `primary postfixStep*` (for call/field/type-application chains without infix operators).
+pub def prattPostfix(
+    primary: Parser s e,
+    postfixStep: (s, e) -> Result (Option e) ParseFail
+): Parser s e =
+    (s: s) -> {
+        let base = primary(s)?;
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, base)
+    }
+
 // ============================================================================
 // Multi-Error Synchronization (`recover`)
 // ============================================================================
@@ -1864,37 +1907,37 @@ pub def recover(
     fallback: Span -> a
 ): Parser s a =
     (s: s) ->
-        if (curAtEnd(s)) p(s)
-        else {
-            let entrySnap = curSave(s);
-            let startOff = curOffset(s);
-            match p(s) {
-                Ok(v) -> Ok(v),
-                Err(_) -> {
-                    let err = finishErrorFor(s);
-                    let ctxCell = curCtx(s);
-                    let m = cellGet(ctxCell);
-                    cellSet(ctxCell, CursorCtx {
-                        fileId: m.fileId,
-                        committed: false,
-                        nl: m.nl,
-                        errPos: curOffset(s),
-                        furthestPos: -1,
-                        sourceName: m.sourceName,
-                        errExpected: "valid input",
-                        errHint: "",
-                        furthestExpected: "valid input",
-                        furthestHint: "",
-                        diagsRev: Cons(err, m.diagsRev),
-                    });
-                    syncRecoverLoop(s, syncUntil, ctxCell);
-                    if (!curMoved(s, entrySnap) && !curAtEnd(s)) {
-                        curAdvanceOne(s)
-                    } else ();
-                    Ok(fallback(spanFrom(s, startOff)))
-                },
-            }
+    if (curAtEnd(s)) p(s)
+    else {
+        let entrySnap = curSave(s);
+        let startOff = curOffset(s);
+        match p(s) {
+            Ok(v) -> Ok(v),
+            Err(_) -> {
+                let err = finishErrorFor(s);
+                let ctxCell = curCtx(s);
+                let m = cellGet(ctxCell);
+                cellSet(ctxCell, CursorCtx {
+                    fileId: m.fileId,
+                    committed: false,
+                    nl: m.nl,
+                    errPos: curOffset(s),
+                    furthestPos: -1,
+                    sourceName: m.sourceName,
+                    errExpected: "valid input",
+                    errHint: "",
+                    furthestExpected: "valid input",
+                    furthestHint: "",
+                    diagsRev: Cons(err, m.diagsRev),
+                });
+                syncRecoverLoop(s, syncUntil, ctxCell);
+                if (!curMoved(s, entrySnap) && !curAtEnd(s)) {
+                    curAdvanceOne(s)
+                } else ();
+                Ok(fallback(spanFrom(s, startOff)))
+            },
         }
+    }
 
 // ============================================================================
 // Token Stream Primitives (`TokCursor t`) & `tokenizeWith`

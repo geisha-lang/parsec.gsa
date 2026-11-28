@@ -17,15 +17,15 @@ use parsec.{
     parse, parseNamed, parsePartial, parseRecovering,
     parseTokens, parseTokensRecovering,
     formatParseError, formatParseErrors,
-    ok, fail, map, value, pair, preceded, terminated, between, delimited,
+    ok, fail, failAt, map, value, pair, preceded, terminated, between, delimited,
     commit, cut, orElse, (<|>), choice, backtrack, opt, optOr,
     peek, notFollowedBy, hadNewline, sameLine, mark, spanFrom,
     spanOf, spanned, mapWithSpan, label, withHint, expect, verify, filterMap,
     lazy, fix,
     many, many1, manyVec, many1Vec, manyUntilVec, skipMany, skipMany1,
-    sepBy, sepBy1, sepByVec, sepBy1Vec, sepEndBy, sepEndByVec,
+    sepBy, sepBy1, sepByVec, sepBy1Vec, sepEndBy, sepEndBy1, sepEndByVec, sepEndBy1Vec,
     foldMany, foldSepBy, count, countVec, chainl1, chainr1,
-    pratt, prattInfix, prattPrec, recover,
+    pratt, prattInfix, prattPostfix, prattPrec, recover,
     peekTok, peekTokKind, atTok, atTokIf, peekNthTok, bumpTok, pushToken,
     eatTok, expectTok, matchTok, expectMatchTok, tok, skipTok,
     dispatch, byteTable,
@@ -906,6 +906,56 @@ def main(): Void = {
                 },
             }
         },
+    };
+
+    // (g) v0.2.1 compiler polish: `sepEndBy` rejects `[,]`, `sepEndBy1*`, `prattPostfix`, infix commit, `failAt`
+    let commaListP = between(skipChar('['), skipChar(']'), sepEndBy(decInt, skipChar(',')));
+    let commaVecP = between(skipChar('['), skipChar(']'), sepEndByVec(decInt, skipChar(',')));
+    match parse(commaListP, "[,]") {
+        Ok(_) -> assertEqStr("sepEndBy_reject_lone_comma", "Err", "Ok"),
+        Err(_) -> (),
+    };
+    match parse(commaVecP, "[,]") {
+        Ok(_) -> assertEqStr("sepEndByVec_reject_lone_comma", "Err", "Ok"),
+        Err(_) -> (),
+    };
+    match parse(between(skipChar('['), skipChar(']'), sepEndBy1(decInt, skipChar(','))), "[1,2,]") {
+        Ok(xs) -> assertEqStr("sepEndBy1_trailing", "2", intToStr(listLen(xs))),
+        Err(e) -> assertEqStr("sepEndBy1_trailing", "Ok", formatParseError(e)),
+    };
+    match parse(between(skipChar('['), skipChar(']'), sepEndBy1Vec(decInt, skipChar(','))), "[1,2,]") {
+        Ok(xs) -> assertEqStr("sepEndBy1Vec_trailing", "2", intToStr(vecLen(xs))),
+        Err(e) -> assertEqStr("sepEndBy1Vec_trailing", "Ok", formatParseError(e)),
+    };
+    let postP = prattPostfix(
+        ident,
+        (s: ByteCursor, acc: String) ->
+            if (bytePeek(s) == 46) {
+                eatChar(s, '.')?;
+                let fld = ident(s)?;
+                Ok(Some(acc + "." + fld))
+            } else Ok(None)
+    );
+    match parse(postP, "a.b.c") {
+        Ok(v) -> assertEqStr("prattPostfix_dots", "a.b.c", v),
+        Err(e) -> assertEqStr("prattPostfix_dots", "a.b.c", formatParseError(e)),
+    };
+    let infixCommitP = opt(prattInfix(
+        decInt,
+        map(char('+'), (_) -> InfixInfo { op: "+", prec: 1, rightAssoc: false }),
+        (l: Int, _: String, r: Int) -> l + r
+    ));
+    match parse(infixCommitP, "1+") {
+        Ok(_) -> assertEqStr("pratt_infix_commit_err", "Err", "Ok"),
+        Err(_) -> (),
+    };
+    let failAtP: ByteParser Int = (s: ByteCursor) -> {
+        let _ = ident(s)?;
+        failAt(s, 1, "custom target", "check column 2")
+    };
+    match parse(failAtP, "abcd") {
+        Ok(_) -> assertEqStr("failAt_col", "Err", "Ok"),
+        Err(e) -> assertEqStr("failAt_col", "2", intToStr(e.col)),
     };
 
     printLn("parsec v0.2 spec: all assertions passed!")
