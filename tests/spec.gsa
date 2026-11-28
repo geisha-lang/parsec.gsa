@@ -1389,5 +1389,22 @@ def main(): Void = {
         + "|" + hrErrExp.expected + ":" + intToStr(hrErrExp.offset) + ":" + intToStr(hrErrExp.endOffset) + ":" + hrErrExp.nearText + ":" + hrErrExp.hint
     );
 
+    //     3. Scoped branch-local `withHint` / `label` / `expect` / `delimited` & reverse short-hinted vs long-unhinted never mix fields across branches
+    let scDigits: ByteParser Int = (q: ByteCursor) -> failSpan(q, spanFile(1, 0, 2), "two decimal digits", "use only digits");
+    let scBare4: ByteParser Int = (q: ByteCursor) -> failSpan(q, spanFile(1, 0, 4), "four letters", "");
+    let scTagged2: ByteParser Int = (q: ByteCursor) -> expect(q, hrB, "two hex digits", "use two hex digits");
+    let runSc = (p: ByteParser Int) -> {
+        let c = newByteCursor("1Z?!", "src", 1);
+        let _ = p(c);
+        let e = finishErrorFor(c);
+        e.expected + ":" + intToStr(e.offset) + ":" + intToStr(e.endOffset) + ":" + e.nearText + ":" + e.hint
+    };
+    assertEqStr("scoped_rhs_withHint_no_leak", "whole word:0:4:1Z?!:word hint", runSc(backtrack(hrA) <|> withHint(hrB, "use two hex digits")));
+    assertEqStr("scoped_rhs_label_no_leak", "whole word:0:4:1Z?!:word hint", runSc(backtrack(hrA) <|> label(hrB, "hex byte")));
+    assertEqStr("scoped_rhs_expect_no_leak", "whole word:0:4:1Z?!:word hint", runSc(backtrack(hrA) <|> scTagged2));
+    assertEqStr("scoped_rhs_delimited_no_leak", "whole word:0:4:1Z?!:word hint", runSc(backtrack(hrA) <|> delimited(ok(0), hrB, ok(1), "use two hex digits")));
+    assertEqStr("scoped_short_hinted_vs_long_bare", "two decimal digits:0:2:1Z:use only digits", runSc(backtrack(scDigits) <|> scBare4));
+    assertEqStr("scoped_long_bare_vs_rhs_withHint_wins_coherent", "prefix:0:2:1Z:use two hex digits", runSc(backtrack(scBare4) <|> withHint(hrB, "use two hex digits")));
+
     printLn("parsec v0.3 spec: all assertions passed!")
 }
