@@ -1136,7 +1136,7 @@ pub def orElse(p1: Parser s a, p2: Parser s a): Parser s a =
         resetBranchErr(ctxCell, false);
         match p1(s) {
             Ok(v) -> {
-                resetBranchErr(ctxCell, savedCommitted);
+                resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
                 Ok(v)
             },
             Err(e) -> {
@@ -1146,7 +1146,7 @@ pub def orElse(p1: Parser s a, p2: Parser s a): Parser s a =
                     swallowBranchFail(ctxCell, e, savedCommitted);
                     match p2(s) {
                         Ok(v) -> {
-                            resetBranchErr(ctxCell, ctxIsCommitted(ctxCell));
+                            resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
                             Ok(v)
                         },
                         Err(e2) -> Err(ensureErrRecorded(ctxCell, e2)),
@@ -1174,7 +1174,7 @@ def choiceLoop(
     resetBranchErr(ctxCell, false);
     match p(s) {
         Ok(v) -> {
-            resetBranchErr(ctxCell, savedCommitted);
+            resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
             Ok(v)
         },
         Err(e) -> {
@@ -1226,7 +1226,7 @@ pub def backtrack(p: Parser s a): Parser s a =
         resetBranchErr(ctxCell, false);
         match p(s) {
             Ok(v) -> {
-                resetBranchErr(ctxCell, savedCommitted);
+                resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
                 Ok(v)
             },
             Err(e) -> {
@@ -1248,7 +1248,7 @@ pub def opt(p: Parser s a): Parser s (Option a) =
         resetBranchErr(ctxCell, false);
         match p(s) {
             Ok(v) -> {
-                resetBranchErr(ctxCell, savedCommitted);
+                resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
                 Ok(Some(v))
             },
             Err(e) -> {
@@ -1271,7 +1271,7 @@ pub def optOr(p: Parser s a, fallback: a): Parser s a =
         resetBranchErr(ctxCell, false);
         match p(s) {
             Ok(v) -> {
-                resetBranchErr(ctxCell, savedCommitted);
+                resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
                 Ok(v)
             },
             Err(e) -> {
@@ -1722,8 +1722,9 @@ def sepByVecLoop(
             }
         },
         Ok(_) -> {
-            let sepCommitted = savedCommitted || ctxIsCommitted(ctxCell);
-            resetBranchErr(ctxCell, false);
+            let sepCut = ctxIsCommitted(ctxCell);
+            let sepCommitted = savedCommitted || sepCut;
+            resetBranchErr(ctxCell, sepCut);
             match p(s) {
                 Ok(v) -> {
                     let nextCommitted = sepCommitted || ctxIsCommitted(ctxCell);
@@ -1822,8 +1823,9 @@ def sepByListLoop(
             }
         },
         Ok(_) -> {
-            let sepCommitted = savedCommitted || ctxIsCommitted(ctxCell);
-            resetBranchErr(ctxCell, false);
+            let sepCut = ctxIsCommitted(ctxCell);
+            let sepCommitted = savedCommitted || sepCut;
+            resetBranchErr(ctxCell, sepCut);
             match p(s) {
                 Ok(v) -> {
                     let nextCommitted = sepCommitted || ctxIsCommitted(ctxCell);
@@ -2062,8 +2064,9 @@ def foldSepByLoop(
             }
         },
         Ok(_) -> {
-            let sepCommitted = savedCommitted || ctxIsCommitted(ctxCell);
-            resetBranchErr(ctxCell, false);
+            let sepCut = ctxIsCommitted(ctxCell);
+            let sepCommitted = savedCommitted || sepCut;
+            resetBranchErr(ctxCell, sepCut);
             match p(s) {
                 Ok(v) -> {
                     let nextCommitted = sepCommitted || ctxIsCommitted(ctxCell);
@@ -2149,10 +2152,14 @@ def chainl1Loop(
             }
         },
         Ok(combine) -> {
-            resetBranchErr(ctxCell, ctxIsCommitted(ctxCell));
+            let opCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+            resetBranchErr(ctxCell, opCommitted);
             match term(s) {
                 Err(rhsErr) -> Err(ensureErrRecorded(ctxCell, rhsErr)),
-                Ok(rhs) -> chainl1Loop(s, term, op, combine(acc, rhs), ctxCell, savedCommitted),
+                Ok(rhs) -> {
+                    let nextCommitted = opCommitted || ctxIsCommitted(ctxCell);
+                    chainl1Loop(s, term, op, combine(acc, rhs), ctxCell, nextCommitted)
+                },
             }
         },
     }
@@ -2211,13 +2218,15 @@ def chainr1Collect(
             }
         },
         Ok(combine) -> {
-            resetBranchErr(ctxCell, ctxIsCommitted(ctxCell));
+            let opCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+            resetBranchErr(ctxCell, opCommitted);
             match term(s) {
                 Err(rhsErr) -> Err(ensureErrRecorded(ctxCell, rhsErr)),
                 Ok(rhs) -> {
+                    let nextCommitted = opCommitted || ctxIsCommitted(ctxCell);
                     vecPush(ops, combine);
                     vecPush(vals, rhs);
-                    chainr1Collect(s, term, op, vals, ops, first, ctxCell, savedCommitted)
+                    chainr1Collect(s, term, op, vals, ops, first, ctxCell, nextCommitted)
                 },
             }
         },
@@ -2264,8 +2273,9 @@ def prattPostfixLoop(
     resetBranchErr(ctxCell, false);
     match postfixStep(s, acc) {
         Ok(Some(nextAcc)) -> {
-            resetBranchErr(ctxCell, savedCommitted);
-            prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, nextAcc)
+            let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+            resetBranchErr(ctxCell, nextCommitted);
+            prattPostfixLoop(s, postfixStep, ctxCell, nextCommitted, nextAcc)
         },
         Ok(None) -> {
             curRestore(s, snap);

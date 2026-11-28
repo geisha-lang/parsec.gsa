@@ -1443,5 +1443,35 @@ def main(): Void = {
         Err(e) -> assertEqStr("recover_then_cut_bare", "valid input:3:4:z:", e.expected + ":" + intToStr(e.offset) + ":" + intToStr(e.endOffset) + ":" + e.nearText + ":" + e.hint),
     };
 
+    //     6. `cut` committed inside a succeeding `orElse` / `choice` / `opt` / `optOr` / `sepBy*` / `foldSepBy` / `chain*` branch propagates outward
+    let cutA: ByteParser Int = cut(value(1, char('a')));
+    let unusedAlt: ByteParser Int = fail("unused");
+    let runCutFlow = (p: ByteParser Int) -> match parseNamed(terminated(p, char('!')) <|> value(9, tag("a?")), "test", "a?") {
+        Ok(v) -> "accepted:" + intToStr(v),
+        Err(e) -> "rejected:" + intToStr(e.offset) + ":" + e.expected,
+    };
+    assertEqStr("cut_flow_direct", "rejected:1:'!'", runCutFlow(cutA));
+    assertEqStr("cut_flow_or_left", "rejected:1:'!'", runCutFlow(cutA <|> unusedAlt));
+    assertEqStr("cut_flow_or_right", "rejected:1:'!'", runCutFlow(unusedAlt <|> cutA));
+    assertEqStr("cut_flow_singleton", "rejected:1:'!'", runCutFlow(choice([cutA])));
+    assertEqStr("cut_flow_choice_last", "rejected:1:'!'", runCutFlow(choice([unusedAlt, cutA])));
+    assertEqStr("cut_flow_opt", "rejected:1:'!'", runCutFlow(value(1, opt(cutA))));
+    assertEqStr("cut_flow_optOr", "rejected:1:'!'", runCutFlow(optOr(cutA, 0)));
+    assertEqStr("cut_flow_explicit_backtrack", "accepted:9", runCutFlow(backtrack(terminated(cutA, char('!'))) <|> value(1, char('a'))));
+    let plainItem: ByteParser Int = value(1, char('a'));
+    let cutComma: ByteParser Char = cut(char(','));
+    let runSepCutFlow = (p: ByteParser Int) -> match parseNamed(terminated(p, char('!')) <|> value(9, tag("a,?")), "test", "a,?") {
+        Ok(v) -> "accepted:" + intToStr(v),
+        Err(e) -> "rejected:" + intToStr(e.offset) + ":" + e.expected,
+    };
+    assertEqStr("cut_flow_sepBy", "rejected:2:'a'", runSepCutFlow(value(1, sepBy(plainItem, cutComma))));
+    assertEqStr("cut_flow_sepBy1", "rejected:2:'a'", runSepCutFlow(value(1, sepBy1(plainItem, cutComma))));
+    assertEqStr("cut_flow_sepByVec", "rejected:2:'a'", runSepCutFlow(value(1, sepByVec(plainItem, cutComma))));
+    assertEqStr("cut_flow_sepBy1Vec", "rejected:2:'a'", runSepCutFlow(value(1, sepBy1Vec(plainItem, cutComma))));
+    assertEqStr("cut_flow_foldSepBy", "rejected:2:'a'", runSepCutFlow(foldSepBy(plainItem, cutComma, () -> 0, (l: Int, r: Int) -> l + r)));
+    assertEqStr("cut_flow_sepEndByUntil", "rejected:2:'a'", runSepCutFlow(value(1, sepEndByUntil(plainItem, cutComma, char(']')))));
+    assertEqStr("cut_flow_chainl1", "rejected:2:'a'", runSepCutFlow(chainl1(plainItem, value((l: Int, r: Int) -> l + r, cutComma))));
+    assertEqStr("cut_flow_chainr1", "rejected:2:'a'", runSepCutFlow(chainr1(plainItem, value((l: Int, r: Int) -> l + r, cutComma))));
+
     printLn("parsec v0.3 spec: all assertions passed!")
 }
