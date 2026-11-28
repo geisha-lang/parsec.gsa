@@ -569,25 +569,43 @@ pub verified def recognize(p: ByteParser a): ByteParser String =
 
 verified def scanWhileLoop(src: String, len: Int, pred: Int -> Bool, i: Int): Int
     requires 0 <= i && len <= strLen(src)
+    ensures res -> i <= res && (i <= len ==> res <= len)
 =
     if (i >= len) i
     else {
         let posCell = cellNew(i);
-        let resCell = cellNew(len);
-        while (cellGet(posCell) < len) {
+        while (cellGet(posCell) >= 0 && cellGet(posCell) < len) {
             let p = cellGet(posCell);
-            if (p >= 0 && p < len) {
-                if (pred(strByteAt(src, p))) {
-                    cellSet(posCell, p + 1)
-                } else {
-                    cellSet(resCell, p);
-                    cellSet(posCell, len)
-                }
+            if (p >= 0 && len >= 16 && p <= len - 16) {
+                if (!pred(strByteAt(src, p))) cellSet(posCell, -(p + 1))
+                else if (!pred(strByteAt(src, p + 1))) cellSet(posCell, -(p + 2))
+                else if (!pred(strByteAt(src, p + 2))) cellSet(posCell, -(p + 3))
+                else if (!pred(strByteAt(src, p + 3))) cellSet(posCell, -(p + 4))
+                else if (!pred(strByteAt(src, p + 4))) cellSet(posCell, -(p + 5))
+                else if (!pred(strByteAt(src, p + 5))) cellSet(posCell, -(p + 6))
+                else if (!pred(strByteAt(src, p + 6))) cellSet(posCell, -(p + 7))
+                else if (!pred(strByteAt(src, p + 7))) cellSet(posCell, -(p + 8))
+                else if (!pred(strByteAt(src, p + 8))) cellSet(posCell, -(p + 9))
+                else if (!pred(strByteAt(src, p + 9))) cellSet(posCell, -(p + 10))
+                else if (!pred(strByteAt(src, p + 10))) cellSet(posCell, -(p + 11))
+                else if (!pred(strByteAt(src, p + 11))) cellSet(posCell, -(p + 12))
+                else if (!pred(strByteAt(src, p + 12))) cellSet(posCell, -(p + 13))
+                else if (!pred(strByteAt(src, p + 13))) cellSet(posCell, -(p + 14))
+                else if (!pred(strByteAt(src, p + 14))) cellSet(posCell, -(p + 15))
+                else if (!pred(strByteAt(src, p + 15))) cellSet(posCell, -(p + 16))
+                else cellSet(posCell, p + 16)
+            } else if (p >= 0 && p < len) {
+                if (pred(strByteAt(src, p))) cellSet(posCell, p + 1)
+                else cellSet(posCell, -(p + 1))
             } else {
                 cellSet(posCell, len)
             }
         };
-        cellGet(resCell)
+        let r = cellGet(posCell);
+        if (r < 0) {
+            let stop = -(r + 1);
+            if (stop >= i && stop <= len) stop else len
+        } else if (r >= i && r <= len) r else len
     }
 
 /// Consume zero or more bytes satisfying `pred` and return an O(1) slice.
@@ -1841,34 +1859,38 @@ verified def scanQuotedSlow(s: ByteCursor, src: String, len: Int, buf: StringBuf
         }
     }
 
-/// Fast SIMD double-quoted string scanner with RFC 8259 escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
-pub def quotedString(s: ByteCursor): Result String ParseFail = {
-    let start = cellGet(s.pos);
-    if (start >= s.len || strByteAt(s.src, start) != 34) {
+verified def quotedStringAt(s: ByteCursor, src: String, len: Int, start: Int): Result String ParseFail
+    requires 0 <= start && start < len && len <= strLen(src)
+=
+    if (strByteAt(src, start) != 34) {
         byteFail(s, "quoted string")
     } else {
         let contentStart = start + 1;
-        let fastRes = scanQuotedFast(s.src, s.len, contentStart);
+        let fastRes = scanQuotedFast(src, len, contentStart);
         if (fastRes >= 0) {
             cellSet(s.pos, fastRes + 1);
-            Ok(ptrSliceFromStr(s.src, contentStart, fastRes - contentStart))
+            Ok(ptrSliceFromStr(src, contentStart, fastRes - contentStart))
         } else {
             let stopIdx = -(fastRes + 1);
-            let n = strLen(s.src);
-            let effLen = if (s.len < n) s.len else n;
-            if (stopIdx < 0 || stopIdx >= effLen) {
+            if (stopIdx >= len) {
                 byteFailAt(s, stopIdx, "closing '\"'")
-            } else if (strByteAt(s.src, stopIdx) < 32) {
+            } else if (strByteAt(src, stopIdx) < 32) {
                 byteFailAt(s, stopIdx, "valid string character")
             } else {
                 let buf = bufNew();
                 if (stopIdx > contentStart) {
-                    bufPushStr(buf, ptrSliceFromStr(s.src, contentStart, stopIdx - contentStart))
+                    bufPushStr(buf, ptrSliceFromStr(src, contentStart, stopIdx - contentStart))
                 } else ();
-                scanQuotedSlow(s, s.src, effLen, buf, stopIdx)
+                scanQuotedSlow(s, src, len, buf, stopIdx)
             }
         }
     }
+
+/// Fast SIMD double-quoted string scanner with RFC 8259 escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
+pub def quotedString(s: ByteCursor): Result String ParseFail = {
+    let start = cellGet(s.pos);
+    if (start < 0 || start >= s.len) byteFail(s, "quoted string")
+    else quotedStringAt(s, s.src, s.len, start)
 }
 
 verified def validateQuotedSlowSpan(s: ByteCursor, src: String, len: Int, fileId: Int, contentStart: Int, idx: Int): Result Span ParseFail
@@ -1939,28 +1961,32 @@ verified def validateQuotedSlowSpan(s: ByteCursor, src: String, len: Int, fileId
         }
     }
 
-/// Zero-copy `Span` variant of `quotedString`: validates RFC 8259 syntax and returns the interior
-/// byte `Span` (between quotes) with zero `String` or `StringBuf` allocation.
-pub def quotedStringSpan(s: ByteCursor): Result Span ParseFail = {
-    let start = cellGet(s.pos);
-    if (start >= s.len || strByteAt(s.src, start) != 34) {
+verified def quotedStringSpanAt(s: ByteCursor, src: String, len: Int, start: Int): Result Span ParseFail
+    requires 0 <= start && start < len && len <= strLen(src)
+=
+    if (strByteAt(src, start) != 34) {
         byteFail(s, "quoted string")
     } else {
         let m = cellGet(s.ctx);
         let contentStart = start + 1;
-        let fastRes = scanQuotedFast(s.src, s.len, contentStart);
+        let fastRes = scanQuotedFast(src, len, contentStart);
         if (fastRes >= 0) {
             cellSet(s.pos, fastRes + 1);
             Ok(Span { fileId: m.fileId, start: contentStart, end: fastRes })
         } else {
             let stopIdx = -(fastRes + 1);
-            let n = strLen(s.src);
-            let effLen = if (s.len < n) s.len else n;
-            if (stopIdx < 0 || stopIdx >= effLen) byteFailAt(s, stopIdx, "closing '\"'")
-            else if (strByteAt(s.src, stopIdx) < 32) byteFailAt(s, stopIdx, "valid string character")
-            else validateQuotedSlowSpan(s, s.src, effLen, m.fileId, contentStart, stopIdx)
+            if (stopIdx >= len) byteFailAt(s, stopIdx, "closing '\"'")
+            else if (strByteAt(src, stopIdx) < 32) byteFailAt(s, stopIdx, "valid string character")
+            else validateQuotedSlowSpan(s, src, len, m.fileId, contentStart, stopIdx)
         }
     }
+
+/// Zero-copy `Span` variant of `quotedString`: validates RFC 8259 syntax and returns the interior
+/// byte `Span` (between quotes) with zero `String` or `StringBuf` allocation.
+pub def quotedStringSpan(s: ByteCursor): Result Span ParseFail = {
+    let start = cellGet(s.pos);
+    if (start < 0 || start >= s.len) byteFail(s, "quoted string")
+    else quotedStringSpanAt(s, s.src, s.len, start)
 }
 
 // ============================================================================

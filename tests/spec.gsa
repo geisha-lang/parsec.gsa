@@ -1,6 +1,5 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listLen}
 use std.vec.{Vec, vecLen, vecGetOr}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
 use std.str.{intToStr, i64ToStr, strContains, parseInt64, parseFloat}
@@ -58,6 +57,21 @@ instance Cursor CustomSpecInput (Int, Bool) {
     def curAdvanceOne(c: CustomSpecInput): Void = curAdvanceOne(c.inner)
     def curCtx(c: CustomSpecInput): Cell CursorCtx = curCtx(c.inner)
     def curDescribeAt(c: CustomSpecInput, off: Int): (Int, String, String, String) = curDescribeAt(c.inner, off)
+}
+
+def listLenIter(xs: List a): Int = {
+    let cur = cellNew(xs);
+    let n = cellNew(0);
+    while (match cellGet(cur) { Nil -> false, Cons(_, _) -> true }) {
+        match cellGet(cur) {
+            Nil -> (),
+            Cons(_, rest) -> {
+                cellSet(n, cellGet(n) + 1);
+                cellSet(cur, rest)
+            },
+        }
+    };
+    cellGet(n)
 }
 
 def assertEqStr(name: String, expected: String, actual: String): Void =
@@ -794,12 +808,12 @@ def main(): Void = {
         (42, value("star", skipByte(42))),
     ]);
     assertEqStr("byteTable", "3", match parse(sepBy(dispP, skipSpaces1), "+ - *") {
-        Ok(xs) -> intToStr(listLen(xs)),
+        Ok(xs) -> intToStr(listLenIter(xs)),
         Err(_) -> "err",
     });
 
     assertEqStr("parsePartial_oneOf", "3@3", match parsePartial(count(3, oneOf("abc")), "abczzz") {
-        Ok((xs, nextOff)) -> intToStr(listLen(xs)) + "@" + intToStr(nextOff),
+        Ok((xs, nextOff)) -> intToStr(listLenIter(xs)) + "@" + intToStr(nextOff),
         Err(_) -> "err",
     });
 
@@ -996,7 +1010,7 @@ def main(): Void = {
         Err(_) -> (),
     };
     match parse(between(skipChar('['), skipChar(']'), sepEndBy1(decInt, skipChar(','))), "[1,2,]") {
-        Ok(xs) -> assertEqStr("sepEndBy1_trailing", "2", intToStr(listLen(xs))),
+        Ok(xs) -> assertEqStr("sepEndBy1_trailing", "2", intToStr(listLenIter(xs))),
         Err(e) -> assertEqStr("sepEndBy1_trailing", "Ok", formatParseError(e)),
     };
     match parse(between(skipChar('['), skipChar(']'), sepEndBy1Vec(decInt, skipChar(','))), "[1,2,]") {
@@ -1069,7 +1083,7 @@ def main(): Void = {
                 pushToken(s, raw);
                 let items = many(splitOne)(s)?;
                 let eofSame = sameLine(ok(77), "same line")(s)?;
-                Ok(intToStr(listLen(items)) + ":" + intToStr(eofSame))
+                Ok(intToStr(listLenIter(items)) + ":" + intToStr(eofSame))
             };
             match parseTokens(splitScenario, "abc", stoks, "split.gsa", describeMiniTok) {
                 Ok(summary) -> assertEqStr("tok_curMoved_and_eof_sameLine", "2:77", summary),
@@ -1084,7 +1098,7 @@ def main(): Void = {
         Ok(xs)
     };
     match parse(bracketInts, "[10, 20, ]") {
-        Ok(xs) -> assertEqStr("sepEndByUntil_trailing", "2", intToStr(listLen(xs))),
+        Ok(xs) -> assertEqStr("sepEndByUntil_trailing", "2", intToStr(listLenIter(xs))),
         Err(e) -> assertEqStr("sepEndByUntil_trailing", "Ok", formatParseError(e)),
     };
     match parse(bracketInts, "[,]") {
@@ -1103,7 +1117,7 @@ def main(): Void = {
     // (i) v0.2.3 regression checks: `ctxDiagsRev(ctx)`, sub-token & zero-width `failSpan`,
     //     same-span kind-only `pushToken` `curMoved`, and `sepEndByUntil*` item `commit` propagation
     let emptyCtx: CursorCtx = cellGet(newByteCursor("", "x", 1).ctx);
-    assertEqStr("ctx_diagsRev_accessor", "0", intToStr(listLen(ctxDiagsRev(emptyCtx))));
+    assertEqStr("ctx_diagsRev_accessor", "0", intToStr(listLenIter(ctxDiagsRev(emptyCtx))));
     assertEqStr("ctx_aux_default_nil", "yes:-1:-1", (match emptyCtx.aux { AuxNil -> "yes", _ -> "no" }) + ":" + intToStr(ctxErrEnd(emptyCtx)) + ":" + intToStr(ctxFurthestEnd(emptyCtx)));
 
     let wordEnt = TokEntry { kind: "word", span: spanFile(1, 0, 4), hadNewline: false };
@@ -1129,7 +1143,7 @@ def main(): Void = {
         Ok(ent.kind)
     };
     match many(reclassStep)(reclassCur) {
-        Ok(xs) -> assertEqStr("tok_reclassify_same_span_many", "2", intToStr(listLen(xs))),
+        Ok(xs) -> assertEqStr("tok_reclassify_same_span_many", "2", intToStr(listLenIter(xs))),
         Err(_) -> assertEqStr("tok_reclassify_same_span_many", "2", "Err"),
     };
 
@@ -1277,7 +1291,7 @@ def main(): Void = {
             Ok(e.kind)
         };
     match many(bigStep)(bigLazyCur) {
-        Ok(xs) -> assertEqStr("lazy_1048576_many", "2:stop", intToStr(listLen(xs)) + ":" + (if (atTok(bigLazyCur, "B")) "B" else "stop")),
+        Ok(xs) -> assertEqStr("lazy_1048576_many", "2:stop", intToStr(listLenIter(xs)) + ":" + (if (atTok(bigLazyCur, "B")) "B" else "stop")),
         Err(_) -> assertEqStr("lazy_1048576_many", "2:stop", "err"),
     };
 
@@ -1311,7 +1325,7 @@ def main(): Void = {
         Ok(ent.kind)
     };
     match many(nonUniqSplit)(nonUniqCur) {
-        Ok(xs) -> assertEqStr("nonunique_desc_many", "2:3", intToStr(listLen(xs)) + ":" + intToStr(curOffset(nonUniqCur))),
+        Ok(xs) -> assertEqStr("nonunique_desc_many", "2:3", intToStr(listLenIter(xs)) + ":" + intToStr(curOffset(nonUniqCur))),
         Err(_) -> assertEqStr("nonunique_desc_many", "2:3", "err"),
     };
 
@@ -1383,7 +1397,7 @@ def main(): Void = {
         Ok(e.kind)
     };
     match many(dsStep)(dsCur) {
-        Ok(xs) -> assertEqStr("dual_snap_many_complete", "2:false", intToStr(listLen(xs)) + ":" + (if (atTok(dsCur, "B")) "true" else "false")),
+        Ok(xs) -> assertEqStr("dual_snap_many_complete", "2:false", intToStr(listLenIter(xs)) + ":" + (if (atTok(dsCur, "B")) "true" else "false")),
         Err(_) -> assertEqStr("dual_snap_many_complete", "2:false", "err"),
     };
 
@@ -1566,7 +1580,7 @@ def runContractBoundaryChecks(): Void = {
     assertEqStr("boundary_takeN_neg", "err", match parse(takeN(-1), "") { Ok(_) -> "ok", Err(_) -> "err" });
     assertEqStr("boundary_takeN_huge", "err", match parse(takeN(2147483647), "abc") { Ok(_) -> "ok", Err(_) -> "err" });
     assertEqStr("boundary_takeN_zero", "", match parse(takeN(0), "") { Ok(v) -> v, Err(_) -> "err" });
-    assertEqStr("boundary_count_zero", "0", match parse(count(0, char('a')), "") { Ok(xs) -> intToStr(listLen(xs)), Err(_) -> "err" });
+    assertEqStr("boundary_count_zero", "0", match parse(count(0, char('a')), "") { Ok(xs) -> intToStr(listLenIter(xs)), Err(_) -> "err" });
     assertEqStr("boundary_count_neg", "0", match parse(countVec(-5, char('a')), "") { Ok(xs) -> intToStr(vecLen(xs)), Err(_) -> "err" });
     assertEqStr("boundary_choice_empty", "err", match parse(choice([]), "a") { Ok(_) -> "ok", Err(_) -> "err" });
     assertEqStr(
@@ -1684,7 +1698,7 @@ def runLargeDevRegressionChecks(): Void = {
         "large_dev_count_50k",
         "50000",
         match parse(count(50000, char('a')), a50k) {
-            Ok(xs) -> intToStr(listLen(xs)),
+            Ok(xs) -> intToStr(listLenIter(xs)),
             Err(_) -> "err",
         }
     );
@@ -1695,6 +1709,25 @@ def runLargeDevRegressionChecks(): Void = {
             Ok(v) -> intToStr(vecLen(v)),
             Err(_) -> "err",
         }
+    );
+
+    // P1-1 regression: empty-src `TokCursor` (`src == ""`) preserves logical error offsets (EOF & token spans)
+    let emptyTokCur = newTokCursorEof("", arrayFreeze(arrayNewZeroed(0)), 23, "empty.tok", 0, (x: String) -> x);
+    let _: Result Span ParseFail = eatTok(emptyTokCur, "TOK");
+    let eofTokErr = finishErrorFor(emptyTokCur);
+    assertEqStr(
+        "empty_src_tok_eof_logical_offset",
+        "23:23:1:24",
+        intToStr(eofTokErr.offset) + ":" + intToStr(eofTokErr.endOffset) + ":" + intToStr(eofTokErr.line) + ":" + intToStr(eofTokErr.col)
+    );
+    let spanToks = arrayFreeze(arrayNew(1, TokEntry { kind: "FIRST", span: spanNew(7, 11), hadNewline: false }));
+    let spanTokCur = newTokCursorEof("", spanToks, 23, "empty.tok", 0, (x: String) -> x);
+    let _: Result Span ParseFail = eatTok(spanTokCur, "OTHER");
+    let spanErr = finishErrorFor(spanTokCur);
+    assertEqStr(
+        "empty_src_tok_span_logical_offset",
+        "7:11:1:8",
+        intToStr(spanErr.offset) + ":" + intToStr(spanErr.endOffset) + ":" + intToStr(spanErr.line) + ":" + intToStr(spanErr.col)
     );
     ()
 }

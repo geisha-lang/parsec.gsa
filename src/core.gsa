@@ -695,12 +695,12 @@ verified def findLineEndLoop(src: String, len: Int, i: Int): Int
 verified def computeErrorLineInfo(src: String, baseOff: Int): (Int, Int, Int, String, Int)
     ensures res -> {
         let (offset, line, col, _, le) = res;
-        offset >= 0 && offset <= strLen(src) && line >= 1 && col >= 1 && 0 <= le && le <= strLen(src)
+        offset >= 0 && (strLen(src) > 0 ==> offset <= strLen(src)) && line >= 1 && col >= 1 && 0 <= le && le <= strLen(src)
     }
 = {
     let len = strLen(src);
     let clampedBase = if (baseOff < 0) 0 else baseOff;
-    let offset = if (clampedBase > len) len else clampedBase;
+    let offset = if (len > 0 && clampedBase > len) len else clampedBase;
     let (line, ls) = if (len > 0) findLineStartLoop(src, offset, 0, 1, 0) else (1, 0);
     let le = if (len > 0) findLineEndLoop(src, len, ls) else 0;
     let colOff = offset - ls;
@@ -710,7 +710,7 @@ verified def computeErrorLineInfo(src: String, baseOff: Int): (Int, Int, Int, St
 }
 
 verified def clampErrorEndOffset(expEnd: Int, descEnd: Int, offset: Int, srcLen: Int): Int
-    requires 0 <= offset && offset <= srcLen
+    requires 0 <= offset && 0 <= srcLen && (srcLen > 0 ==> offset <= srcLen)
     ensures res -> res >= offset
 =
     if (expEnd >= 0) {
