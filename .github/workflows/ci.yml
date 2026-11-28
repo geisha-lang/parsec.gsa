@@ -108,6 +108,26 @@ jobs:
           }
           def main(): Void = ()
           EOF
-          geisha build --target wasm32 /tmp/parsec_wasm_smoke.gsa -o /tmp/parsec_wasm_smoke.wasm
+          geisha --target wasm32 --pkg parsec=src --src-root src /tmp/parsec_wasm_smoke.gsa -o /tmp/parsec_wasm_smoke.wasm
           test -s /tmp/parsec_wasm_smoke.wasm
+          if command -v node >/dev/null 2>&1; then
+            node -e '
+              const fs = require("fs");
+              const wasm = fs.readFileSync("/tmp/parsec_wasm_smoke.wasm");
+              let mem;
+              const utf8 = (ptr, len) => Buffer.from(mem.buffer, ptr, len).toString("utf8");
+              WebAssembly.instantiate(wasm, {
+                env: {
+                  gs_wasm_write: () => {},
+                  gs_wasm_panic: (p, l) => { throw new Error("wasm panic: " + utf8(p, l)); }
+                }
+              }).then(({ instance }) => {
+                mem = instance.exports.memory;
+                if (typeof instance.exports._start === "function") instance.exports._start();
+                const res = instance.exports.eval_sum();
+                if (res !== 42) throw new Error("expected 42, got " + res);
+                console.log("wasm smoke eval_sum() =", res);
+              }).catch((err) => { console.error(err); process.exit(1); });
+            '
+          fi
           rm -f /tmp/parsec_wasm_smoke.gsa /tmp/parsec_wasm_smoke.wasm
