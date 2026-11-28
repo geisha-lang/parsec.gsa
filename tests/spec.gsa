@@ -8,11 +8,12 @@ use std.char.{isDigitByte, isIdentStartByte}
 use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
 use std.json.{parse as jsonParse, stringify as jsonStringify}
 use parsec.{
-    Cursor, Parser, ByteParser, TokParser, ByteCursor, TokEntry, TokCursor,
-    Span, Spanned, ParseFail, ParseError, CursorCtx, InfixInfo,
+    Cursor, Parser, ByteParser, TokParser, ByteCursor, TokEntry, TokSnap, TokCursor,
+    Span, Spanned, ParseFail, ParseError, CursorAux, AuxNil, CursorCtx, InfixInfo,
     spanNew, spanFile, unionSpan,
     curSave, curRestore, curMoved, curOffset, curLastEnd, curHadNewline, curAtEnd, curAdvanceOne, curCtx, curDescribeAt,
-    ctxFailAt, ctxFailSpan,
+    tokSnapIdx, tokSnapLastEnd, tokSnapPushed,
+    ctxDiagsRev, ctxErrEnd, ctxFurthestEnd, ctxFailAt, ctxFailSpan,
     newByteCursor, newTokCursor, newTokCursorEof, newTokCursorLazy, finishErrorFor,
     byteSrc, byteLen, bytePos, byteSetPos, bytePeek, byteFail,
     eatChar, eatTag, eatSymbol, expectSymbol, lex,
@@ -1045,10 +1046,11 @@ def main(): Void = {
         Err(e) -> assertEqStr("sepEndByUntil_missing_sep", "']'", e.expected),
     };
 
-    // (i) v0.2.3 regression checks: `CursorCtx.diagsRev`, sub-token & zero-width `failSpan`,
+    // (i) v0.2.3 regression checks: `ctxDiagsRev(ctx)`, sub-token & zero-width `failSpan`,
     //     same-span kind-only `pushToken` `curMoved`, and `sepEndByUntil*` item `commit` propagation
     let emptyCtx: CursorCtx = cellGet(newByteCursor("", "x", 1).ctx);
-    assertEqStr("ctx_diagsRev_field", "0", intToStr(listLen(emptyCtx.diagsRev)));
+    assertEqStr("ctx_diagsRev_accessor", "0", intToStr(listLen(ctxDiagsRev(emptyCtx))));
+    assertEqStr("ctx_aux_default_nil", "yes:-1:-1", (match emptyCtx.aux { AuxNil -> "yes", _ -> "no" }) + ":" + intToStr(ctxErrEnd(emptyCtx)) + ":" + intToStr(ctxFurthestEnd(emptyCtx)));
 
     let wordEnt = TokEntry { kind: "word", span: spanFile(1, 0, 4), hadNewline: false };
     let wordCur = newTokCursor("word", arrayFreeze(arrayNew(1, wordEnt)), "file", 1, (x: String) -> x);
@@ -1092,13 +1094,13 @@ def main(): Void = {
         Err(e) -> assertEqStr("sepEndByUntilVec_item_commit", "err@2", "err@" + intToStr(e.offset)),
     };
 
-    // (j) v0.2.4 regression checks:
-    //     1. Exact `TokCursor.lastEnd: Cell Int` & `curSave` `(Int, Int, List (TokEntry t))` signature compatibility
+    // (j) v0.2.4+ regression checks:
+    //     1. Exact `TokCursor.lastEnd: Cell Int` & `curSave` `TokSnap t` signature
     //     2. `failSpan` leaves `CursorCtx.errExpected`/`furthestExpected` untouched & plain `fail` preserves arbitrary control-byte labels
     //     3. `newTokCursorLazy` fetches tokens strictly on demand without upfront array copies
     let compatEnt = TokEntry { kind: "word", span: spanNew(0, 4), hadNewline: false };
     let compatCur = newTokCursor("word", arrayFreeze(arrayNew(1, compatEnt)), "file", 1, (x: String) -> x);
-    let explicitSnap: (Int, Int, List (TokEntry String)) = curSave(compatCur);
+    let explicitSnap: TokSnap String = curSave(compatCur);
     let _ = bumpTok(compatCur);
     let lastEndInt: Int = cellGet(compatCur.lastEnd);
     assertEqStr("tok_lastEnd_cell_int", "4", intToStr(lastEndInt));
@@ -1161,14 +1163,18 @@ def main(): Void = {
         src: "word",
         tokens: rawTokArr,
         count: 1,
+        eofOff: 4,
         idx: cellNew(0),
         lastEnd: cellNew(0),
         pushed: cellNew(Nil),
+        pushStamps: cellNew(Nil),
+        nextStamp: cellNew(intToI64(0)),
         ctx: newByteCursor("word", "file", 1).ctx,
         describeTok: (x: String) -> x,
+        fetchTok: None,
     };
     let _ = bumpTok(rawTokCur);
-    assertEqStr("v021_tok_ctor_8fields", "4", intToStr(curLastEnd(rawTokCur)));
+    assertEqStr("v030_tok_ctor_fields", "4", intToStr(curLastEnd(rawTokCur)));
 
     let wrapCur = CustomSpecInput { inner: newByteCursor("word", "file", 1) };
     let _: Result Int ParseFail = fail("identifier")(wrapCur);
@@ -1178,9 +1184,8 @@ def main(): Void = {
     let _ = bumpTok(abCur);
     let abBase = curSave(abCur);
     pushToken(abCur, TokEntry { kind: "A", span: spanNew(0, 1), hadNewline: false });
-    let abLeft = curSave(abCur);
-    let (abSnapIdx, _, _) = abLeft;
-    assertEqStr("snap_raw_idx_unpacked", "1:1", intToStr(cellGet(abCur.idx)) + ":" + intToStr(abSnapIdx));
+    let abLeft: TokSnap String = curSave(abCur);
+    assertEqStr("snap_raw_idx_unpacked", "1:1:1", intToStr(cellGet(abCur.idx)) + ":" + intToStr(abLeft.idx) + ":" + intToStr(tokSnapIdx(abLeft)));
     curRestore(abCur, abBase);
     pushToken(abCur, TokEntry { kind: "B", span: spanNew(0, 1), hadNewline: false });
     assertEqStr("snap_branch_ab_moved", "true", if (curMoved(abCur, abLeft)) "true" else "false");
@@ -1279,5 +1284,54 @@ def main(): Void = {
     };
     assertEqStr("held_eof_and_lazy_no_eviction", "23:23", intToStr(curOffset(heldEofCur)) + ":" + intToStr(curOffset(heldLazyCur)));
 
-    printLn("parsec v0.2 spec: all assertions passed!")
+    // (m) v0.3.0 regression checks:
+    //     1. Simultaneous live snapshots (`left` = A, `right` = B, `third` = C) at identical span/newline/description never overwrite each other
+    //     2. `curSave` inside `many` element parser after `pushToken` never aliases an outer `many` snapshot
+    let dsWord = (k: String) -> TokEntry { kind: k, span: spanNew(0, 1), hadNewline: false };
+    let dsCur = newTokCursor("x", arrayFreeze(arrayNew(1, dsWord("x"))), "file", 1, (_: String) -> "identifier");
+    let _ = bumpTok(dsCur);
+    pushToken(dsCur, dsWord("A"));
+    let dsLeft = curSave(dsCur);
+    let _ = bumpTok(dsCur);
+    pushToken(dsCur, dsWord("B"));
+    assertEqStr("dual_snap_before_save_b", "true", if (curMoved(dsCur, dsLeft)) "true" else "false");
+    let dsRight = curSave(dsCur);
+    assertEqStr(
+        "dual_snap_after_save_b",
+        "true:true",
+        (if (curMoved(dsCur, dsLeft)) "true" else "false") + ":" + (if (!curMoved(dsCur, dsRight)) "true" else "false")
+    );
+    let _ = bumpTok(dsCur);
+    pushToken(dsCur, dsWord("C"));
+    let dsThird = curSave(dsCur);
+    assertEqStr(
+        "triple_snap_distinct",
+        "true:true:true",
+        (if (curMoved(dsCur, dsLeft)) "true" else "false")
+        + ":" + (if (curMoved(dsCur, dsRight)) "true" else "false")
+        + ":" + (if (!curMoved(dsCur, dsThird)) "true" else "false")
+    );
+    curRestore(dsCur, dsLeft);
+    assertEqStr(
+        "dual_snap_restored_a",
+        "true:true:true",
+        (if (atTok(dsCur, "A")) "true" else "false")
+        + ":" + (if (curMoved(dsCur, dsRight)) "true" else "false")
+        + ":" + (if (curMoved(dsCur, dsThird)) "true" else "false")
+    );
+    let dsStep = (q: TokCursor String) -> {
+        let e = bumpTok(q)?;
+        if (e.kind == "A") {
+            pushToken(q, dsWord("B"));
+            let _ = curSave(q);
+            ()
+        } else ();
+        Ok(e.kind)
+    };
+    match many(dsStep)(dsCur) {
+        Ok(xs) -> assertEqStr("dual_snap_many_complete", "2:false", intToStr(listLen(xs)) + ":" + (if (atTok(dsCur, "B")) "true" else "false")),
+        Err(_) -> assertEqStr("dual_snap_many_complete", "2:false", "err"),
+    };
+
+    printLn("parsec v0.3 spec: all assertions passed!")
 }
