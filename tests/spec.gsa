@@ -13,7 +13,7 @@ use parsec.{
     spanNew, spanFile, unionSpan,
     curSave, curRestore, curMoved, curOffset, curLastEnd, curHadNewline, curAtEnd, curAdvanceOne, curCtx, curDescribeAt,
     ctxFailAt, ctxFailSpan,
-    newByteCursor, newTokCursor, newTokCursorLazy, finishErrorFor,
+    newByteCursor, newTokCursor, newTokCursorEof, newTokCursorLazy, finishErrorFor,
     byteSrc, byteLen, bytePos, byteSetPos, bytePeek, byteFail,
     eatChar, eatTag, eatSymbol, expectSymbol, lex,
     skipTrivia, tokenize,
@@ -1232,6 +1232,52 @@ def main(): Void = {
     let _: Result Int ParseFail = ctxFailAt(mixSpanCur.ctx, 1, "next", "");
     let mixSpanErr = finishErrorFor(mixSpanCur);
     assertEqStr("ctxFailAt_clears_span", "next:1:2:ord", mixSpanErr.expected + ":" + intToStr(mixSpanErr.offset) + ":" + intToStr(mixSpanErr.endOffset) + ":" + mixSpanErr.nearText);
+
+    // (l) v0.2.6 regression checks:
+    //     1. Non-unique `describeTok` (`(_) -> "identifier"`) still detects kind-only `pushToken` progress via 64-bit push stamps
+    //     2. Zero-eviction metadata retention across 1,000+ `failSpan` contexts and 8,192+ `newTokCursorEof`/`newTokCursorLazy` cursors
+    let nonUniqRoot = TokEntry { kind: "abc", span: spanFile(1, 0, 3), hadNewline: true };
+    let nonUniqCur = newTokCursor("abc", arrayFreeze(arrayNew(1, nonUniqRoot)), "expr", 1, (_: String) -> "identifier");
+    let _ = bumpTok(nonUniqCur);
+    pushToken(nonUniqCur, nonUniqRoot);
+    let nonUniqSnap = curSave(nonUniqCur);
+    let _ = bumpTok(nonUniqCur);
+    pushToken(nonUniqCur, TokEntry { kind: "bc", span: spanFile(1, 0, 3), hadNewline: true });
+    assertEqStr("nonunique_desc_moved", "true", if (curMoved(nonUniqCur, nonUniqSnap)) "true" else "false");
+    curRestore(nonUniqCur, nonUniqSnap);
+    assertEqStr("nonunique_desc_restore_unmoved", "false", if (curMoved(nonUniqCur, nonUniqSnap)) "true" else "false");
+    let nonUniqSplit = (c: TokCursor String) -> {
+        let ent = bumpTok(c)?;
+        if (ent.kind == "abc") pushToken(c, TokEntry { kind: "bc", span: spanFile(1, 0, 3), hadNewline: true }) else ();
+        Ok(ent.kind)
+    };
+    match many(nonUniqSplit)(nonUniqCur) {
+        Ok(xs) -> assertEqStr("nonunique_desc_many", "2:3", intToStr(listLen(xs)) + ":" + intToStr(curOffset(nonUniqCur))),
+        Err(_) -> assertEqStr("nonunique_desc_many", "2:3", "err"),
+    };
+
+    let heldSpanFirst = newByteCursor("word", "first", 1);
+    let _: Result Int ParseFail = failSpan(heldSpanFirst, spanNew(0, 4), "word", "");
+    let heldSpanBefore = (finishErrorFor(heldSpanFirst)).endOffset;
+    let hsIdx = cellNew(0);
+    while (cellGet(hsIdx) < 1024) {
+        let other = newByteCursor("word", "other", 2);
+        let _: Result Int ParseFail = failSpan(other, spanNew(0, 4), "word", "");
+        cellSet(hsIdx, cellGet(hsIdx) + 1)
+    };
+    let heldSpanAfter = (finishErrorFor(heldSpanFirst)).endOffset;
+    assertEqStr("held_span_no_eviction", "4:4", intToStr(heldSpanBefore) + ":" + intToStr(heldSpanAfter));
+
+    let emptyToks: ImmArray (TokEntry String) = arrayFreeze(arrayNew(0, nonUniqRoot));
+    let heldEofCur = newTokCursorEof("", emptyToks, 23, "keep", 1, (x: String) -> x);
+    let heldLazyCur = newTokCursorLazy("", 0, 23, (i: Int) -> TokEntry { kind: "t", span: spanNew(i, i + 1), hadNewline: false }, "keep", 1, (x: String) -> x);
+    let htIdx = cellNew(0);
+    while (cellGet(htIdx) < 8500) {
+        let _ = newTokCursorEof("", emptyToks, 23, "other", 2, (x: String) -> x);
+        let _ = newTokCursorLazy("", 0, 23, (i: Int) -> TokEntry { kind: "t", span: spanNew(i, i + 1), hadNewline: false }, "other", 2, (x: String) -> x);
+        cellSet(htIdx, cellGet(htIdx) + 1)
+    };
+    assertEqStr("held_eof_and_lazy_no_eviction", "23:23", intToStr(curOffset(heldEofCur)) + ":" + intToStr(curOffset(heldLazyCur)));
 
     printLn("parsec v0.2 spec: all assertions passed!")
 }

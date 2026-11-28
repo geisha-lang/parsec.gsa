@@ -1,4 +1,4 @@
-# parsec.gsa (`v0.2.5`)
+# parsec.gsa (`v0.2.6`)
 
 Zero-dependency, Geisha-native, compiler-grade parser combinators for `native`, `wasm32`, `js`, and `ios`.
 
@@ -25,7 +25,7 @@ Add `parsec` to your `geisha.toml`:
 
 ```toml
 [deps]
-parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.2.5" }
+parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.2.6" }
 ```
 
 ## Quick Example (Direct-Style `?` + `pratt` + `recover`)
