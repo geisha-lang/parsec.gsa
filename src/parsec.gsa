@@ -82,16 +82,17 @@ pub instance Eq ParseError {
     def (!=)(a, b) = !(a == b)
 }
 
-data ErrSlot {
-    ErrSlot {
-        errPos: Cell Int,
-        errExpected: Cell String,
-        furthestPos: Cell Int,
-        furthestExpected: Cell String,
+data StateMeta {
+    StateMeta {
+        committed: Bool,
+        errPos: Int,
+        furthestPos: Int,
+        errExpected: String,
+        furthestExpected: String,
     },
 }
 
-/// Single-allocation mutable parsing cursor shared across a parse run.
+/// Compact mutable parsing cursor shared across a parse run (2 nursery cells total).
 ///
 /// Exposed so performance-critical leaf parsers can use `mkParser` + `state*`
 /// primitives directly while composing seamlessly with algebraic combinators.
@@ -100,8 +101,7 @@ pub data ParseState {
         src: String,
         len: Int,
         pos: Cell Int,
-        committed: Cell Bool,
-        err: Cell ErrSlot,
+        meta: Cell StateMeta,
     },
 }
 
@@ -110,8 +110,36 @@ pub data Parser a {
     MkParser(ParseState -> Option a),
 }
 
-// Pre-allocated singleton for zero-allocation `Parser Void` successes.
-def okUnit: Option Void = Some(())
+def isCommitted(st: ParseState): Bool = {
+    let m = cellGet(st.meta);
+    m.committed
+}
+
+def clearCommitted(st: ParseState): Void = {
+    let m = cellGet(st.meta);
+    if (m.committed) {
+        cellSet(st.meta, StateMeta {
+            committed: false,
+            errPos: m.errPos,
+            furthestPos: m.furthestPos,
+            errExpected: m.errExpected,
+            furthestExpected: m.furthestExpected,
+        })
+    } else ()
+}
+
+def setCommitted(st: ParseState, flag: Bool): Void = {
+    let m = cellGet(st.meta);
+    if (m.committed != flag) {
+        cellSet(st.meta, StateMeta {
+            committed: flag,
+            errPos: m.errPos,
+            furthestPos: m.furthestPos,
+            errExpected: m.errExpected,
+            furthestExpected: m.furthestExpected,
+        })
+    } else ()
+}
 
 // ============================================================================
 // Low-Level ParseState Accessors (for custom zero-overhead leaf parsers)
@@ -151,31 +179,35 @@ pub def stateBump(st: ParseState): Int = {
 /// Record a zero-allocation failure at the current cursor offset and return `None`.
 pub def stateFail(st: ParseState, expected: String): Option a = {
     let p = cellGet(st.pos);
-    let e = cellGet(st.err);
-    cellSet(e.errPos, p);
-    cellSet(e.errExpected, expected);
-    if (p >= cellGet(e.furthestPos)) {
-        cellSet(e.furthestPos, p);
-        cellSet(e.furthestExpected, expected)
-    } else ();
+    let m = cellGet(st.meta);
+    let updateFurthest = p >= m.furthestPos;
+    cellSet(st.meta, StateMeta {
+        committed: m.committed,
+        errPos: p,
+        furthestPos: if (updateFurthest) p else m.furthestPos,
+        errExpected: expected,
+        furthestExpected: if (updateFurthest) expected else m.furthestExpected,
+    });
     None
 }
 
 /// Record a zero-allocation failure at an explicit byte offset and return `None`.
 pub def stateFailAt(st: ParseState, offset: Int, expected: String): Option a = {
-    let e = cellGet(st.err);
-    cellSet(e.errPos, offset);
-    cellSet(e.errExpected, expected);
-    if (offset >= cellGet(e.furthestPos)) {
-        cellSet(e.furthestPos, offset);
-        cellSet(e.furthestExpected, expected)
-    } else ();
+    let m = cellGet(st.meta);
+    let updateFurthest = offset >= m.furthestPos;
+    cellSet(st.meta, StateMeta {
+        committed: m.committed,
+        errPos: offset,
+        furthestPos: if (updateFurthest) offset else m.furthestPos,
+        errExpected: expected,
+        furthestExpected: if (updateFurthest) expected else m.furthestExpected,
+    });
     None
 }
 
 /// Mark the current branch as committed (`cut`), preventing outer `<|>` / `choice`
 /// / `many` / `optional` from backtracking past this point.
-pub def stateCut(st: ParseState): Void = cellSet(st.committed, true)
+pub def stateCut(st: ParseState): Void = setCommitted(st, true)
 
 // ============================================================================
 // Running Parsers & Compact 1D Diagnostics
@@ -185,12 +217,12 @@ def newState(src: String): ParseState = ParseState {
     src: src,
     len: strLen(src),
     pos: cellNew(0),
-    committed: cellNew(false),
-    err: cellNew(ErrSlot {
-        errPos: cellNew(0),
-        errExpected: cellNew("valid input"),
-        furthestPos: cellNew(-1),
-        furthestExpected: cellNew("valid input"),
+    meta: cellNew(StateMeta {
+        committed: false,
+        errPos: 0,
+        furthestPos: -1,
+        errExpected: "valid input",
+        furthestExpected: "valid input",
     }),
 }
 
@@ -239,12 +271,11 @@ def buildParseError(source: String, src: String, len: Int, rawOffset: Int, expec
 }
 
 def finishError(source: String, st: ParseState): ParseError = {
-    let e = cellGet(st.err);
-    let fPos = cellGet(e.furthestPos);
-    if (cellGet(st.committed) || fPos < 0) {
-        buildParseError(source, st.src, st.len, cellGet(e.errPos), cellGet(e.errExpected))
+    let m = cellGet(st.meta);
+    if (m.committed || m.furthestPos < 0) {
+        buildParseError(source, st.src, st.len, m.errPos, m.errExpected)
     } else {
-        buildParseError(source, st.src, st.len, fPos, cellGet(e.furthestExpected))
+        buildParseError(source, st.src, st.len, m.furthestPos, m.furthestExpected)
     }
 }
 
@@ -313,10 +344,7 @@ pub def parsePartial(p: Parser a, src: String): Result (a, Int) ParseError = mat
 // ============================================================================
 
 /// Parser that succeeds without consuming input and yields `x`.
-pub def pureP(x: a): Parser a = {
-    let wrapped = Some(x);
-    MkParser((_: ParseState) -> wrapped)
-}
+pub def pureP(x: a): Parser a = MkParser((_: ParseState) -> Some(x))
 
 /// Parser that always fails at the current position with `expected`.
 pub def failP(expected: String): Parser a = MkParser((st: ParseState) -> stateFail(st, expected))
@@ -330,14 +358,11 @@ pub def mapP(p: Parser a, g: a -> b): Parser b = match p {
 }
 
 /// Replace the output of `p` with constant `val` when `p` succeeds (zero allocation at parse time).
-pub def valueP(val: b, p: Parser a): Parser b = {
-    let wrapped = Some(val);
-    match p {
-        MkParser(fp) -> MkParser((st: ParseState) -> match fp(st) {
-            Some(_) -> wrapped,
-            None -> None,
-        }),
-    }
+pub def valueP(val: b, p: Parser a): Parser b = match p {
+    MkParser(fp) -> MkParser((st: ParseState) -> match fp(st) {
+        Some(_) -> Some(val),
+        None -> None,
+    }),
 }
 
 /// Applicative application (`<*>`).
@@ -460,20 +485,20 @@ pub def between(openP: Parser o, closeP: Parser c, p: Parser a): Parser a =
 pub def alt(p1: Parser a, p2: Parser a): Parser a = match (p1, p2) {
     (MkParser(f1), MkParser(f2)) -> MkParser((st: ParseState) -> {
         let savedPos = cellGet(st.pos);
-        let savedCommitted = cellGet(st.committed);
-        cellSet(st.committed, false);
+        let savedCommitted = isCommitted(st);
+        if (savedCommitted) clearCommitted(st) else ();
         let res = f1(st);
         match res {
             Some(_) -> {
-                if (savedCommitted) cellSet(st.committed, true) else ();
+                if (savedCommitted) setCommitted(st, true) else ();
                 res
             },
             None -> {
-                if (cellGet(st.committed)) {
+                if (isCommitted(st)) {
                     None
                 } else {
                     cellSet(st.pos, savedPos);
-                    cellSet(st.committed, savedCommitted);
+                    if (savedCommitted) setCommitted(st, true) else ();
                     f2(st)
                 }
             },
@@ -492,20 +517,20 @@ def choiceLoop(
 ): Option a =
     if (idx >= n) {
         cellSet(st.pos, savedPos);
-        cellSet(st.committed, savedCommitted);
+        setCommitted(st, savedCommitted);
         None
     } else {
         let fp = vecGetOr(fns, idx, fallback);
         cellSet(st.pos, savedPos);
-        cellSet(st.committed, false);
+        clearCommitted(st);
         let res = fp(st);
         match res {
             Some(_) -> {
-                if (savedCommitted) cellSet(st.committed, true) else ();
+                if (savedCommitted) setCommitted(st, true) else ();
                 res
             },
             None -> {
-                if (cellGet(st.committed)) None
+                if (isCommitted(st)) None
                 else choiceLoop(st, fns, n, fallback, savedPos, savedCommitted, idx + 1)
             },
         }
@@ -532,7 +557,7 @@ pub def choice(ps: List (Parser a)): Parser a = {
         let fallback = vecGetOr(fns, 0, (st: ParseState) -> stateFail(st, "alternative"));
         MkParser((st: ParseState) -> {
             let savedPos = cellGet(st.pos);
-            let savedCommitted = cellGet(st.committed);
+            let savedCommitted = isCommitted(st);
             choiceLoop(st, fns, n, fallback, savedPos, savedCommitted, 0)
         })
     }
@@ -575,13 +600,16 @@ pub def label(p: Parser a, expected: String): Parser a = match p {
         match res {
             Some(_) -> res,
             None -> {
-                let e = cellGet(st.err);
-                if (cellGet(e.errPos) == savedPos) {
-                    cellSet(e.errExpected, expected);
-                    if (savedPos >= cellGet(e.furthestPos)) {
-                        cellSet(e.furthestPos, savedPos);
-                        cellSet(e.furthestExpected, expected)
-                    } else ()
+                let m = cellGet(st.meta);
+                if (m.errPos == savedPos) {
+                    let updateFurthest = savedPos >= m.furthestPos;
+                    cellSet(st.meta, StateMeta {
+                        committed: m.committed,
+                        errPos: m.errPos,
+                        furthestPos: if (updateFurthest) savedPos else m.furthestPos,
+                        errExpected: expected,
+                        furthestExpected: if (updateFurthest) expected else m.furthestExpected,
+                    })
                 } else ();
                 None
             },
@@ -600,7 +628,7 @@ pub def (<?>)(p: Parser a, expected: String): Parser a = label(p, expected)
 /// will NOT backtrack and will surface the exact failure.
 pub def cut(p: Parser a): Parser a = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> {
-        cellSet(st.committed, true);
+        setCommitted(st, true);
         fp(st)
     }),
 }
@@ -609,17 +637,17 @@ pub def cut(p: Parser a): Parser a = match p {
 pub def tryP(p: Parser a): Parser a = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> {
         let savedPos = cellGet(st.pos);
-        let savedCommitted = cellGet(st.committed);
-        cellSet(st.committed, false);
+        let savedCommitted = isCommitted(st);
+        if (savedCommitted) clearCommitted(st) else ();
         let res = fp(st);
         match res {
             Some(_) -> {
-                if (savedCommitted) cellSet(st.committed, true) else ();
+                if (savedCommitted) setCommitted(st, true) else ();
                 res
             },
             None -> {
                 cellSet(st.pos, savedPos);
-                cellSet(st.committed, savedCommitted);
+                setCommitted(st, savedCommitted);
                 None
             },
         }
@@ -628,68 +656,62 @@ pub def tryP(p: Parser a): Parser a = match p {
 
 /// Parse `p` optionally: returns `Some(v)` on match, `None` on uncommitted failure.
 /// Propagates failure if `p` fails after `cut`.
-pub def optional(p: Parser a): Parser (Option a) = {
-    let someNone: Option (Option a) = Some(None);
-    match p {
-        MkParser(fp) -> MkParser((st: ParseState) -> {
-            let savedPos = cellGet(st.pos);
-            let savedCommitted = cellGet(st.committed);
-            cellSet(st.committed, false);
-            match fp(st) {
-                Some(v) -> {
-                    if (savedCommitted) cellSet(st.committed, true) else ();
-                    Some(Some(v))
-                },
-                None -> {
-                    if (cellGet(st.committed)) {
-                        None
-                    } else {
-                        cellSet(st.pos, savedPos);
-                        cellSet(st.committed, savedCommitted);
-                        someNone
-                    }
-                },
-            }
-        }),
-    }
+pub def optional(p: Parser a): Parser (Option a) = match p {
+    MkParser(fp) -> MkParser((st: ParseState) -> {
+        let savedPos = cellGet(st.pos);
+        let savedCommitted = isCommitted(st);
+        if (savedCommitted) clearCommitted(st) else ();
+        match fp(st) {
+            Some(v) -> {
+                if (savedCommitted) setCommitted(st, true) else ();
+                Some(Some(v))
+            },
+            None -> {
+                if (isCommitted(st)) {
+                    None
+                } else {
+                    cellSet(st.pos, savedPos);
+                    if (savedCommitted) setCommitted(st, true) else ();
+                    Some(None)
+                }
+            },
+        }
+    }),
 }
 
 /// Parse `p` optionally, returning `fallback` on uncommitted failure.
-pub def optOr(p: Parser a, fallback: a): Parser a = {
-    let someFallback = Some(fallback);
-    match p {
-        MkParser(fp) -> MkParser((st: ParseState) -> {
-            let savedPos = cellGet(st.pos);
-            let savedCommitted = cellGet(st.committed);
-            cellSet(st.committed, false);
-            let res = fp(st);
-            match res {
-                Some(_) -> {
-                    if (savedCommitted) cellSet(st.committed, true) else ();
-                    res
-                },
-                None -> {
-                    if (cellGet(st.committed)) {
-                        None
-                    } else {
-                        cellSet(st.pos, savedPos);
-                        cellSet(st.committed, savedCommitted);
-                        someFallback
-                    }
-                },
-            }
-        }),
-    }
+pub def optOr(p: Parser a, fallback: a): Parser a = match p {
+    MkParser(fp) -> MkParser((st: ParseState) -> {
+        let savedPos = cellGet(st.pos);
+        let savedCommitted = isCommitted(st);
+        if (savedCommitted) clearCommitted(st) else ();
+        let res = fp(st);
+        match res {
+            Some(_) -> {
+                if (savedCommitted) setCommitted(st, true) else ();
+                res
+            },
+            None -> {
+                if (isCommitted(st)) {
+                    None
+                } else {
+                    cellSet(st.pos, savedPos);
+                    if (savedCommitted) setCommitted(st, true) else ();
+                    Some(fallback)
+                }
+            },
+        }
+    }),
 }
 
 /// Positive lookahead: run `p` without advancing the cursor.
 pub def peek(p: Parser a): Parser a = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> {
         let savedPos = cellGet(st.pos);
-        let savedCommitted = cellGet(st.committed);
+        let savedCommitted = isCommitted(st);
         let res = fp(st);
         cellSet(st.pos, savedPos);
-        cellSet(st.committed, savedCommitted);
+        setCommitted(st, savedCommitted);
         res
     }),
 }
@@ -698,22 +720,13 @@ pub def peek(p: Parser a): Parser a = match p {
 pub def notFollowedBy(p: Parser a, expected: String): Parser Void = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> {
         let savedPos = cellGet(st.pos);
-        let savedCommitted = cellGet(st.committed);
-        let e = cellGet(st.err);
-        let savedErrPos = cellGet(e.errPos);
-        let savedFurthestPos = cellGet(e.furthestPos);
-        let savedErrExp = cellGet(e.errExpected);
-        let savedFurthestExp = cellGet(e.furthestExpected);
+        let savedMeta = cellGet(st.meta);
         let res = fp(st);
         cellSet(st.pos, savedPos);
-        cellSet(st.committed, savedCommitted);
-        cellSet(e.errPos, savedErrPos);
-        cellSet(e.furthestPos, savedFurthestPos);
-        cellSet(e.errExpected, savedErrExp);
-        cellSet(e.furthestExpected, savedFurthestExp);
+        cellSet(st.meta, savedMeta);
         match res {
             Some(_) -> stateFail(st, expected),
-            None -> okUnit,
+            None -> Some(()),
         }
     }),
 }
@@ -824,22 +837,22 @@ pub def fix(build: Parser a -> Parser a): Parser a = {
 
 def manyVecLoop(st: ParseState, fp: ParseState -> Option a, out: Vec a, savedCommitted: Bool): Option (Vec a) = {
     let before = cellGet(st.pos);
-    cellSet(st.committed, false);
+    clearCommitted(st);
     match fp(st) {
         Some(v) -> {
             vecPush(out, v);
             if (cellGet(st.pos) == before) {
-                cellSet(st.committed, savedCommitted);
+                setCommitted(st, savedCommitted);
                 Some(out)
             } else {
                 manyVecLoop(st, fp, out, savedCommitted)
             }
         },
         None -> {
-            if (cellGet(st.committed)) None
+            if (isCommitted(st)) None
             else {
                 cellSet(st.pos, before);
-                cellSet(st.committed, savedCommitted);
+                if (savedCommitted) setCommitted(st, true) else ();
                 Some(out)
             }
         },
@@ -850,7 +863,7 @@ def manyVecLoop(st: ParseState, fp: ParseState -> Option a, out: Vec a, savedCom
 pub def manyVec(p: Parser a): Parser (Vec a) = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> {
         let out: Vec a = vecNew();
-        let savedCommitted = cellGet(st.committed);
+        let savedCommitted = isCommitted(st);
         manyVecLoop(st, fp, out, savedCommitted)
     }),
 }
@@ -862,7 +875,7 @@ pub def many1Vec(p: Parser a): Parser (Vec a) = match p {
         Some(first) -> {
             let out: Vec a = vecNew();
             vecPush(out, first);
-            let savedCommitted = cellGet(st.committed);
+            let savedCommitted = isCommitted(st);
             manyVecLoop(st, fp, out, savedCommitted)
         },
     }),
@@ -870,22 +883,22 @@ pub def many1Vec(p: Parser a): Parser (Vec a) = match p {
 
 def manyListLoop(st: ParseState, fp: ParseState -> Option a, acc: List a, savedCommitted: Bool): Option (List a) = {
     let before = cellGet(st.pos);
-    cellSet(st.committed, false);
+    clearCommitted(st);
     match fp(st) {
         Some(v) -> {
             let nextAcc = Cons(v, acc);
             if (cellGet(st.pos) == before) {
-                cellSet(st.committed, savedCommitted);
+                setCommitted(st, savedCommitted);
                 Some(listRev(nextAcc))
             } else {
                 manyListLoop(st, fp, nextAcc, savedCommitted)
             }
         },
         None -> {
-            if (cellGet(st.committed)) None
+            if (isCommitted(st)) None
             else {
                 cellSet(st.pos, before);
-                cellSet(st.committed, savedCommitted);
+                if (savedCommitted) setCommitted(st, true) else ();
                 Some(listRev(acc))
             }
         },
@@ -895,7 +908,7 @@ def manyListLoop(st: ParseState, fp: ParseState -> Option a, acc: List a, savedC
 /// Parse zero or more occurrences of `p` into a `List a` (self-TCO).
 pub def many(p: Parser a): Parser (List a) = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedCommitted = cellGet(st.committed);
+        let savedCommitted = isCommitted(st);
         manyListLoop(st, fp, Nil, savedCommitted)
     }),
 }
@@ -905,7 +918,7 @@ pub def many1(p: Parser a): Parser (List a) = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> match fp(st) {
         None -> None,
         Some(first) -> {
-            let savedCommitted = cellGet(st.committed);
+            let savedCommitted = isCommitted(st);
             manyListLoop(st, fp, Cons(first, Nil), savedCommitted)
         },
     }),
@@ -913,22 +926,22 @@ pub def many1(p: Parser a): Parser (List a) = match p {
 
 def skipManyLoop(st: ParseState, fp: ParseState -> Option a, savedCommitted: Bool): Option Void = {
     let before = cellGet(st.pos);
-    cellSet(st.committed, false);
+    clearCommitted(st);
     match fp(st) {
         Some(_) -> {
             if (cellGet(st.pos) == before) {
-                cellSet(st.committed, savedCommitted);
-                okUnit
+                setCommitted(st, savedCommitted);
+                Some(())
             } else {
                 skipManyLoop(st, fp, savedCommitted)
             }
         },
         None -> {
-            if (cellGet(st.committed)) None
+            if (isCommitted(st)) None
             else {
                 cellSet(st.pos, before);
-                cellSet(st.committed, savedCommitted);
-                okUnit
+                if (savedCommitted) setCommitted(st, true) else ();
+                Some(())
             }
         },
     }
@@ -937,7 +950,7 @@ def skipManyLoop(st: ParseState, fp: ParseState -> Option a, savedCommitted: Boo
 /// Parse and discard zero or more occurrences of `p` (zero allocation).
 pub def skipMany(p: Parser a): Parser Void = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedCommitted = cellGet(st.committed);
+        let savedCommitted = isCommitted(st);
         skipManyLoop(st, fp, savedCommitted)
     }),
 }
@@ -947,7 +960,7 @@ pub def skipMany1(p: Parser a): Parser Void = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> match fp(st) {
         None -> None,
         Some(_) -> {
-            let savedCommitted = cellGet(st.committed);
+            let savedCommitted = isCommitted(st);
             skipManyLoop(st, fp, savedCommitted)
         },
     }),
@@ -955,22 +968,22 @@ pub def skipMany1(p: Parser a): Parser Void = match p {
 
 def foldManyLoop(st: ParseState, fp: ParseState -> Option a, step: (b, a) -> b, acc: b, savedCommitted: Bool): Option b = {
     let before = cellGet(st.pos);
-    cellSet(st.committed, false);
+    clearCommitted(st);
     match fp(st) {
         Some(v) -> {
             let nextAcc = step(acc, v);
             if (cellGet(st.pos) == before) {
-                cellSet(st.committed, savedCommitted);
+                setCommitted(st, savedCommitted);
                 Some(nextAcc)
             } else {
                 foldManyLoop(st, fp, step, nextAcc, savedCommitted)
             }
         },
         None -> {
-            if (cellGet(st.committed)) None
+            if (isCommitted(st)) None
             else {
                 cellSet(st.pos, before);
-                cellSet(st.committed, savedCommitted);
+                if (savedCommitted) setCommitted(st, true) else ();
                 Some(acc)
             }
         },
@@ -981,7 +994,7 @@ def foldManyLoop(st: ParseState, fp: ParseState -> Option a, step: (b, a) -> b, 
 /// `init` is a thunk so mutable accumulators are fresh on every parse run.
 pub def foldMany(p: Parser a, init: () -> b, step: (b, a) -> b): Parser b = match p {
     MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedCommitted = cellGet(st.committed);
+        let savedCommitted = isCommitted(st);
         foldManyLoop(st, fp, step, init(), savedCommitted)
     }),
 }
@@ -994,13 +1007,13 @@ def sepByVecLoop(
     savedCommitted: Bool
 ): Option (Vec a) = {
     let before = cellGet(st.pos);
-    cellSet(st.committed, false);
+    clearCommitted(st);
     match fs(st) {
         None -> {
-            if (cellGet(st.committed)) None
+            if (isCommitted(st)) None
             else {
                 cellSet(st.pos, before);
-                cellSet(st.committed, savedCommitted);
+                if (savedCommitted) setCommitted(st, true) else ();
                 Some(out)
             }
         },
@@ -1010,10 +1023,10 @@ def sepByVecLoop(
                 sepByVecLoop(st, fp, fs, out, savedCommitted)
             },
             None -> {
-                if (cellGet(st.committed)) None
+                if (isCommitted(st)) None
                 else {
                     cellSet(st.pos, before);
-                    cellSet(st.committed, savedCommitted);
+                    if (savedCommitted) setCommitted(st, true) else ();
                     Some(out)
                 }
             },
@@ -1026,14 +1039,14 @@ pub def sepByVec(p: Parser a, sep: Parser s): Parser (Vec a) = match (p, sep) {
     (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> {
         let out: Vec a = vecNew();
         let savedPos = cellGet(st.pos);
-        let savedCommitted = cellGet(st.committed);
-        cellSet(st.committed, false);
+        let savedCommitted = isCommitted(st);
+        if (savedCommitted) clearCommitted(st) else ();
         match fp(st) {
             None -> {
-                if (cellGet(st.committed)) None
+                if (isCommitted(st)) None
                 else {
                     cellSet(st.pos, savedPos);
-                    cellSet(st.committed, savedCommitted);
+                    if (savedCommitted) setCommitted(st, true) else ();
                     Some(out)
                 }
             },
@@ -1052,7 +1065,7 @@ pub def sepBy1Vec(p: Parser a, sep: Parser s): Parser (Vec a) = match (p, sep) {
         Some(first) -> {
             let out: Vec a = vecNew();
             vecPush(out, first);
-            let savedCommitted = cellGet(st.committed);
+            let savedCommitted = isCommitted(st);
             sepByVecLoop(st, fp, fs, out, savedCommitted)
         },
     }),
@@ -1066,23 +1079,23 @@ def sepByListLoop(
     savedCommitted: Bool
 ): Option (List a) = {
     let before = cellGet(st.pos);
-    cellSet(st.committed, false);
+    clearCommitted(st);
     match fs(st) {
         None -> {
-            if (cellGet(st.committed)) None
+            if (isCommitted(st)) None
             else {
                 cellSet(st.pos, before);
-                cellSet(st.committed, savedCommitted);
+                if (savedCommitted) setCommitted(st, true) else ();
                 Some(listRev(acc))
             }
         },
         Some(_) -> match fp(st) {
             Some(v) -> sepByListLoop(st, fp, fs, Cons(v, acc), savedCommitted),
             None -> {
-                if (cellGet(st.committed)) None
+                if (isCommitted(st)) None
                 else {
                     cellSet(st.pos, before);
-                    cellSet(st.committed, savedCommitted);
+                    if (savedCommitted) setCommitted(st, true) else ();
                     Some(listRev(acc))
                 }
             },
@@ -1091,26 +1104,23 @@ def sepByListLoop(
 }
 
 /// Parse zero or more `p` separated by `sep` into a `List a`.
-pub def sepBy(p: Parser a, sep: Parser s): Parser (List a) = {
-    let someNil: Option (List a) = Some(Nil);
-    match (p, sep) {
-        (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> {
-            let savedPos = cellGet(st.pos);
-            let savedCommitted = cellGet(st.committed);
-            cellSet(st.committed, false);
-            match fp(st) {
-                None -> {
-                    if (cellGet(st.committed)) None
-                    else {
-                        cellSet(st.pos, savedPos);
-                        cellSet(st.committed, savedCommitted);
-                        someNil
-                    }
-                },
-                Some(first) -> sepByListLoop(st, fp, fs, Cons(first, Nil), savedCommitted),
-            }
-        }),
-    }
+pub def sepBy(p: Parser a, sep: Parser s): Parser (List a) = match (p, sep) {
+    (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> {
+        let savedPos = cellGet(st.pos);
+        let savedCommitted = isCommitted(st);
+        if (savedCommitted) clearCommitted(st) else ();
+        match fp(st) {
+            None -> {
+                if (isCommitted(st)) None
+                else {
+                    cellSet(st.pos, savedPos);
+                    if (savedCommitted) setCommitted(st, true) else ();
+                    Some(Nil)
+                }
+            },
+            Some(first) -> sepByListLoop(st, fp, fs, Cons(first, Nil), savedCommitted),
+        }
+    }),
 }
 
 /// Parse one or more `p` separated by `sep` into a `List a`.
@@ -1118,7 +1128,7 @@ pub def sepBy1(p: Parser a, sep: Parser s): Parser (List a) = match (p, sep) {
     (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> match fp(st) {
         None -> None,
         Some(first) -> {
-            let savedCommitted = cellGet(st.committed);
+            let savedCommitted = isCommitted(st);
             sepByListLoop(st, fp, fs, Cons(first, Nil), savedCommitted)
         },
     }),
@@ -1137,23 +1147,23 @@ def foldSepByLoop(
     savedCommitted: Bool
 ): Option b = {
     let before = cellGet(st.pos);
-    cellSet(st.committed, false);
+    clearCommitted(st);
     match fs(st) {
         None -> {
-            if (cellGet(st.committed)) None
+            if (isCommitted(st)) None
             else {
                 cellSet(st.pos, before);
-                cellSet(st.committed, savedCommitted);
+                if (savedCommitted) setCommitted(st, true) else ();
                 Some(acc)
             }
         },
         Some(_) -> match fp(st) {
             Some(v) -> foldSepByLoop(st, fp, fs, step, step(acc, v), savedCommitted),
             None -> {
-                if (cellGet(st.committed)) None
+                if (isCommitted(st)) None
                 else {
                     cellSet(st.pos, before);
-                    cellSet(st.committed, savedCommitted);
+                    if (savedCommitted) setCommitted(st, true) else ();
                     Some(acc)
                 }
             },
@@ -1167,14 +1177,14 @@ pub def foldSepBy(p: Parser a, sep: Parser s, init: () -> b, step: (b, a) -> b):
         (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> {
             let acc0 = init();
             let savedPos = cellGet(st.pos);
-            let savedCommitted = cellGet(st.committed);
-            cellSet(st.committed, false);
+            let savedCommitted = isCommitted(st);
+            if (savedCommitted) clearCommitted(st) else ();
             match fp(st) {
                 None -> {
-                    if (cellGet(st.committed)) None
+                    if (isCommitted(st)) None
                     else {
                         cellSet(st.pos, savedPos);
-                        cellSet(st.committed, savedCommitted);
+                        if (savedCommitted) setCommitted(st, true) else ();
                         Some(acc0)
                     }
                 },
@@ -1218,13 +1228,13 @@ def chainl1Loop(
     savedCommitted: Bool
 ): Option a = {
     let before = cellGet(st.pos);
-    cellSet(st.committed, false);
+    clearCommitted(st);
     match fop(st) {
         None -> {
-            if (cellGet(st.committed)) None
+            if (isCommitted(st)) None
             else {
                 cellSet(st.pos, before);
-                cellSet(st.committed, savedCommitted);
+                if (savedCommitted) setCommitted(st, true) else ();
                 Some(acc)
             }
         },
@@ -1240,7 +1250,7 @@ pub def chainl1(term: Parser a, op: Parser ((a, a) -> a)): Parser a = match (ter
     (MkParser(ft), MkParser(fop)) -> MkParser((st: ParseState) -> match ft(st) {
         None -> None,
         Some(first) -> {
-            let savedCommitted = cellGet(st.committed);
+            let savedCommitted = isCommitted(st);
             chainl1Loop(st, ft, fop, first, savedCommitted)
         },
     }),
@@ -1271,13 +1281,13 @@ def chainr1Collect(
     savedCommitted: Bool
 ): Option a = {
     let before = cellGet(st.pos);
-    cellSet(st.committed, false);
+    clearCommitted(st);
     match fop(st) {
         None -> {
-            if (cellGet(st.committed)) None
+            if (isCommitted(st)) None
             else {
                 cellSet(st.pos, before);
-                cellSet(st.committed, savedCommitted);
+                if (savedCommitted) setCommitted(st, true) else ();
                 let nOps = vecLen(ops);
                 let lastVal = vecGetOr(vals, nOps, first);
                 let noop: (a, a) -> a = (x, _) -> x;
@@ -1303,7 +1313,7 @@ pub def chainr1(term: Parser a, op: Parser ((a, a) -> a)): Parser a = match (ter
             let vals: Vec a = vecNew();
             let ops: Vec ((a, a) -> a) = vecNew();
             vecPush(vals, first);
-            let savedCommitted = cellGet(st.committed);
+            let savedCommitted = isCommitted(st);
             chainr1Collect(st, ft, fop, vals, ops, first, savedCommitted)
         },
     }),
@@ -1361,7 +1371,7 @@ pub def byteTable(defaultP: Parser a, entries: List (Int, Parser a)): Parser a =
 
 /// Succeed iff the cursor is at the end of input.
 pub def eof(): Parser Void = MkParser((st: ParseState) ->
-    if (cellGet(st.pos) >= st.len) okUnit
+    if (cellGet(st.pos) >= st.len) Some(())
     else stateFail(st, "end of input")
 )
 
@@ -1407,12 +1417,11 @@ def byteLabel(b: Int): String =
 /// Match an exact byte `b` (zero allocation at parse time).
 pub def byte(b: Int): Parser Int = {
     let lbl = byteLabel(b);
-    let wrapped = Some(b);
     MkParser((st: ParseState) -> {
         let i = cellGet(st.pos);
         if (i < st.len && strByteAt(st.src, i) == b) {
             cellSet(st.pos, i + 1);
-            wrapped
+            Some(b)
         } else {
             stateFail(st, lbl)
         }
@@ -1426,7 +1435,7 @@ pub def skipByte(b: Int): Parser Void = {
         let i = cellGet(st.pos);
         if (i < st.len && strByteAt(st.src, i) == b) {
             cellSet(st.pos, i + 1);
-            okUnit
+            Some(())
         } else {
             stateFail(st, lbl)
         }
@@ -1437,12 +1446,11 @@ pub def skipByte(b: Int): Parser Void = {
 pub def char(c: Char): Parser Char = {
     let b = charToInt(c);
     let lbl = byteLabel(b);
-    let wrapped = Some(c);
     MkParser((st: ParseState) -> {
         let i = cellGet(st.pos);
         if (i < st.len && strByteAt(st.src, i) == b) {
             cellSet(st.pos, i + 1);
-            wrapped
+            Some(c)
         } else {
             stateFail(st, lbl)
         }
@@ -1559,12 +1567,11 @@ def matchTagLoop(src: String, start: Int, lit: String, m: Int, k: Int): Bool =
 pub def tag(lit: String): Parser String = {
     let m = strLen(lit);
     let lbl = "\"" + lit + "\"";
-    let wrapped = Some(lit);
     MkParser((st: ParseState) -> {
         let start = cellGet(st.pos);
         if (start + m <= st.len && matchTagLoop(st.src, start, lit, m, 0)) {
             cellSet(st.pos, start + m);
-            wrapped
+            Some(lit)
         } else {
             stateFail(st, lbl)
         }
@@ -1579,7 +1586,7 @@ pub def skipTag(lit: String): Parser Void = {
         let start = cellGet(st.pos);
         if (start + m <= st.len && matchTagLoop(st.src, start, lit, m, 0)) {
             cellSet(st.pos, start + m);
-            okUnit
+            Some(())
         } else {
             stateFail(st, lbl)
         }
@@ -1629,7 +1636,7 @@ pub def skipWhile(pred: Int -> Bool): Parser Void = MkParser((st: ParseState) ->
     let start = cellGet(st.pos);
     let end = scanWhileLoop(st.src, st.len, pred, start);
     if (end != start) cellSet(st.pos, end) else ();
-    okUnit
+    Some(())
 })
 
 /// Skip one or more bytes satisfying `pred` (zero allocation).
@@ -1640,7 +1647,7 @@ pub def skipWhile1(pred: Int -> Bool, expected: String): Parser Void = MkParser(
         stateFail(st, expected)
     } else {
         cellSet(st.pos, end);
-        okUnit
+        Some(())
     }
 })
 
@@ -1693,7 +1700,7 @@ pub def skipUntilByte(stop: Int): Parser Void = {
         let start = cellGet(st.pos);
         let end = scanUntilByteSimd(st.src, st.len, stop32, stop16, stop, start);
         if (end != start) cellSet(st.pos, end) else ();
-        okUnit
+        Some(())
     })
 }
 
@@ -1727,7 +1734,7 @@ def skipSpacesRaw(st: ParseState): Void = {
 /// Inline SIMD-accelerated ASCII whitespace skipper (`' '`, `'\t'`, `'\n'`, `'\r'`; zero allocation).
 pub def skipSpaces(): Parser Void = MkParser((st: ParseState) -> {
     skipSpacesRaw(st);
-    okUnit
+    Some(())
 })
 
 /// SIMD-accelerated skipper requiring at least one ASCII whitespace byte.
@@ -1742,7 +1749,7 @@ pub def skipSpaces1(): Parser Void = MkParser((st: ParseState) -> {
     if (end == start) stateFail(st, "whitespace")
     else {
         cellSet(st.pos, end);
-        okUnit
+        Some(())
     }
 })
 
@@ -1772,7 +1779,7 @@ pub def skipHorizontalSpaces(): Parser Void = MkParser((st: ParseState) -> {
             else start
         } else start;
     if (end != start) cellSet(st.pos, end) else ();
-    okUnit
+    Some(())
 })
 
 /// Run `p` and consume any trailing ASCII whitespace (zero re-boxing, O(1) fast path when no ws).
@@ -1948,45 +1955,151 @@ pub def hexInt(): Parser Int = MkParser((st: ParseState) -> {
     }
 })
 
-def scanDigitsLoop(src: String, len: Int, i: Int): Int =
-    if (i < len && isDigitByte(strByteAt(src, i))) scanDigitsLoop(src, len, i + 1)
-    else i
+def pow10Exact(e: Int): Float =
+    if (e <= 11) {
+        if (e <= 5) {
+            if (e == 0) 1.0
+            else if (e == 1) 10.0
+            else if (e == 2) 100.0
+            else if (e == 3) 1000.0
+            else if (e == 4) 10000.0
+            else 100000.0
+        } else {
+            if (e == 6) 1000000.0
+            else if (e == 7) 10000000.0
+            else if (e == 8) 100000000.0
+            else if (e == 9) 1000000000.0
+            else if (e == 10) 10000000000.0
+            else 100000000000.0
+        }
+    } else {
+        if (e <= 17) {
+            if (e == 12) 1000000000000.0
+            else if (e == 13) 10000000000000.0
+            else if (e == 14) 100000000000000.0
+            else if (e == 15) 1000000000000000.0
+            else if (e == 16) 10000000000000000.0
+            else 100000000000000000.0
+        } else {
+            if (e == 18) 1000000000000000000.0
+            else if (e == 19) 10000000000000000000.0
+            else if (e == 20) 100000000000000000000.0
+            else if (e == 21) 1000000000000000000000.0
+            else 10000000000000000000000.0
+        }
+    }
+
+def u53ToFloat(mant: Int64): Float = {
+    let hi = i64ToInt(mant >>> 28);
+    let lo = i64ToInt(mant) & 0x0FFFFFFF;
+    intToFloat(hi) * 268435456.0 + intToFloat(lo)
+}
+
+def scanFloatMantLoop(
+    src: String,
+    len: Int,
+    thresh: Int64,
+    i: Int,
+    mant: Int64,
+    expAdj: Int,
+    isFrac: Bool,
+    exact: Bool
+): (Int, Int64, Int, Bool) =
+    if (i >= len) (i, mant, expAdj, exact)
+    else {
+        let d = strByteAt(src, i) - 48;
+        if (d < 0 || d > 9) (i, mant, expAdj, exact)
+        else if (exact) {
+            if (mant < thresh || (mant == thresh && d <= 1)) {
+                let nextMant = mant * intToI64(10) + intToI64(d);
+                let nextAdj = if (isFrac) expAdj - 1 else expAdj;
+                scanFloatMantLoop(src, len, thresh, i + 1, nextMant, nextAdj, isFrac, true)
+            } else if (d == 0 && !isFrac) {
+                scanFloatMantLoop(src, len, thresh, i + 1, mant, expAdj + 1, false, true)
+            } else {
+                scanFloatMantLoop(src, len, thresh, i + 1, mant, expAdj, isFrac, false)
+            }
+        } else {
+            scanFloatMantLoop(src, len, thresh, i + 1, mant, expAdj, isFrac, false)
+        }
+    }
+
+def scanExpDigitsLoop(src: String, len: Int, i: Int, acc: Int): (Int, Int) =
+    if (i >= len) (i, acc)
+    else {
+        let d = strByteAt(src, i) - 48;
+        if (d < 0 || d > 9) (i, acc)
+        else {
+            let nextAcc = if (acc < 10000) acc * 10 + d else 10000;
+            scanExpDigitsLoop(src, len, i + 1, nextAcc)
+        }
+    }
 
 /// Fast floating-point literal parser (`-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`).
-pub def floatLit(): Parser Float = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let i0 = if (start < st.len && strByteAt(st.src, start) == 45) start + 1 else start;
-    let i1 = scanDigitsLoop(st.src, st.len, i0);
-    if (i1 == i0) {
-        stateFail(st, "number")
-    } else {
-        let i2 = if (i1 < st.len && strByteAt(st.src, i1) == 46) {
-            let fEnd = scanDigitsLoop(st.src, st.len, i1 + 1);
-            if (fEnd == i1 + 1) -1 else fEnd
-        } else i1;
-        if (i2 < 0) {
-            stateFailAt(st, start, "number")
+///
+/// Uses Clinger's IEEE-754 exact register fast path (`mant <= 2^53 - 1` and `|exp10| <= 22`)
+/// to compute `Float` with zero substring allocation, falling back to `parseFloat` on
+/// >53-bit mantissas or extreme exponents for 100% round-trip exactness.
+pub def floatLit(): Parser Float = {
+    let thresh: Int64 = intToI64(900719925) * intToI64(1000000) + intToI64(474099);
+    MkParser((st: ParseState) -> {
+        let start = cellGet(st.pos);
+        let neg = start < st.len && strByteAt(st.src, start) == 45;
+        let i0 = if (neg) start + 1 else start;
+        let (i1, m1, adj1, ex1) = scanFloatMantLoop(st.src, st.len, thresh, i0, intToI64(0), 0, false, true);
+        if (i1 == i0) {
+            stateFail(st, "number")
         } else {
-            let i3 = if (i2 < st.len && (strByteAt(st.src, i2) == 101 || strByteAt(st.src, i2) == 69)) {
-                let e0 = i2 + 1;
-                let e1 = if (e0 < st.len && (strByteAt(st.src, e0) == 43 || strByteAt(st.src, e0) == 45)) e0 + 1 else e0;
-                let eEnd = scanDigitsLoop(st.src, st.len, e1);
-                if (eEnd == e1) -1 else eEnd
-            } else i2;
-            if (i3 < 0) {
+            let (i2, m2, adj2, ex2) =
+                if (i1 < st.len && strByteAt(st.src, i1) == 46) {
+                    let (fEnd, fm, fadj, fex) = scanFloatMantLoop(st.src, st.len, thresh, i1 + 1, m1, adj1, true, ex1);
+                    if (fEnd == i1 + 1) (-1, fm, fadj, false) else (fEnd, fm, fadj, fex)
+                } else (i1, m1, adj1, ex1);
+            if (i2 < 0) {
                 stateFailAt(st, start, "number")
             } else {
-                match parseFloat(ptrSliceFromStr(st.src, start, i3 - start)) {
-                    Ok(f) -> {
-                        cellSet(st.pos, i3);
-                        Some(f)
-                    },
-                    Err(_) -> stateFailAt(st, start, "number"),
+                let (i3, exp10, ex3) =
+                    if (i2 < st.len && (strByteAt(st.src, i2) == 101 || strByteAt(st.src, i2) == 69)) {
+                        let e0 = i2 + 1;
+                        let (expNeg, e1) =
+                            if (e0 < st.len && strByteAt(st.src, e0) == 45) (true, e0 + 1)
+                            else if (e0 < st.len && strByteAt(st.src, e0) == 43) (false, e0 + 1)
+                            else (false, e0);
+                        let (eEnd, expMag) = scanExpDigitsLoop(st.src, st.len, e1, 0);
+                        if (eEnd == e1) (-1, 0, false)
+                        else {
+                            let signedExp = if (expNeg) 0 - expMag else expMag;
+                            let totalExp = adj2 + signedExp;
+                            (eEnd, totalExp, ex2 && expMag < 10000)
+                        }
+                    } else (i2, adj2, ex2);
+                if (i3 < 0) {
+                    stateFailAt(st, start, "number")
+                } else if (ex3 && exp10 >= -22 && exp10 <= 22) {
+                    cellSet(st.pos, i3);
+                    if (m2 == intToI64(0)) {
+                        Some(if (neg) -0.0 else 0.0)
+                    } else {
+                        let mf = u53ToFloat(m2);
+                        let mag =
+                            if (exp10 == 0) mf
+                            else if (exp10 > 0) mf * pow10Exact(exp10)
+                            else mf / pow10Exact(0 - exp10);
+                        Some(if (neg) -mag else mag)
+                    }
+                } else {
+                    match parseFloat(ptrSliceFromStr(st.src, start, i3 - start)) {
+                        Ok(f) -> {
+                            cellSet(st.pos, i3);
+                            Some(f)
+                        },
+                        Err(_) -> stateFailAt(st, start, "number"),
+                    }
                 }
             }
         }
-    }
-})
+    })
+}
 
 def pushUtf8Codepoint(buf: StringBuf, cp: Int): Void =
     if (cp < 128) {
@@ -2279,7 +2392,7 @@ pub def skipWhileByteSet(bs: SimdByteSet): Parser Void = MkParser((st: ParseStat
     let start = cellGet(st.pos);
     let end = scanByteSetWhileSimd(st.src, st.len, bs, start);
     if (end != start) cellSet(st.pos, end) else ();
-    okUnit
+    Some(())
 })
 
 /// Skip one or more bytes in `bs` at 32 bytes/iter (zero allocation).
@@ -2289,7 +2402,7 @@ pub def skipWhile1ByteSet(bs: SimdByteSet, expected: String): Parser Void = MkPa
     if (end == start) stateFail(st, expected)
     else {
         cellSet(st.pos, end);
-        okUnit
+        Some(())
     }
 })
 
@@ -2306,7 +2419,7 @@ pub def skipUntilByteSet(bs: SimdByteSet): Parser Void = MkParser((st: ParseStat
     let start = cellGet(st.pos);
     let end = scanByteSetUntilSimd(st.src, st.len, bs, start);
     if (end != start) cellSet(st.pos, end) else ();
-    okUnit
+    Some(())
 })
 
 /// Build a precomputed SIMD `takeWhileByteSet` parser matching any byte in `chars`.

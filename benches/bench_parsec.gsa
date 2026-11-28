@@ -12,11 +12,11 @@ use std.simd.{
     U8x32, SimdByteSet, simdLoadStr, simdLoadStrTail, bitmask, (==~), byteSetFromStr, matchByteSet32
 }
 use parsec.{
-    Parser, ParseState, mkParser, stateSrc, stateLen, statePos, stateSetPos, stateFail,
+    Parser, MkParser, ParseState, mkParser, stateSrc, stateLen, statePos, stateSetPos, stateFail,
     parse, failP, pair, between, fix,
     sepBy, sepByVec, chainl1, byteTable,
     skipByte, skipTag, skipSpaces, lexeme,
-    decInt, quotedString, quotedStringSpan, takeWhile, takeWhileChars,
+    decInt, decInt64, floatLit, quotedString, quotedStringSpan, takeWhile, takeWhileChars,
     (<|>), (<*), (*>), (<$)
 }
 
@@ -100,41 +100,26 @@ def scanDigits(src: String, n: Int, i: Int): Int =
     if (i < n && isDigitByte(strByteAt(src, i))) scanDigits(src, n, i + 1)
     else i
 
-def jsonNumberP(): Parser Value = mkParser((st: ParseState) -> {
-    let src = stateSrc(st);
-    let n = stateLen(st);
-    let start = statePos(st);
-    let i0 = if (start < n && strByteAt(src, start) == 45) start + 1 else start;
-    let i1 = scanDigits(src, n, i0);
-    if (i1 == i0) {
-        stateFail(st, "JSON number")
-    } else {
-        let hasDot = i1 < n && strByteAt(src, i1) == 46;
-        let i2 = if (hasDot) scanDigits(src, n, i1 + 1) else i1;
-        let hasExp = i2 < n && (strByteAt(src, i2) == 101 || strByteAt(src, i2) == 69);
-        let i3 = if (hasExp) {
-            let e0 = i2 + 1;
-            let e1 = if (e0 < n && (strByteAt(src, e0) == 43 || strByteAt(src, e0) == 45)) e0 + 1 else e0;
-            scanDigits(src, n, e1)
-        } else i2;
-        stateSetPos(st, i3);
-        let slice = ptrSliceFromStr(src, start, i3 - start);
-        if (!hasDot && !hasExp) {
-            match parseInt64(slice) {
-                Ok(v) -> Some(VInt(v)),
-                Err(_) -> match parseFloat(slice) {
-                    Ok(f) -> Some(VFloat(f)),
-                    Err(_) -> stateFail(st, "JSON number"),
-                },
-            }
+def jsonNumberP(): Parser Value = {
+    let fP = VFloat <$> floatLit();
+    let iP = VInt <$> decInt64();
+    mkParser((st: ParseState) -> {
+        let src = stateSrc(st);
+        let n = stateLen(st);
+        let start = statePos(st);
+        let i0 = if (start < n && strByteAt(src, start) == 45) start + 1 else start;
+        let i1 = scanDigits(src, n, i0);
+        if (i1 == i0) {
+            stateFail(st, "JSON number")
         } else {
-            match parseFloat(slice) {
-                Ok(f) -> Some(VFloat(f)),
-                Err(_) -> stateFail(st, "JSON number"),
+            let isFlt = i1 < n && (strByteAt(src, i1) == 46 || strByteAt(src, i1) == 101 || strByteAt(src, i1) == 69);
+            let chosen = if (isFlt) fP else iP;
+            match chosen {
+                MkParser(fn) -> fn(st),
             }
         }
-    }
-})
+    })
+}
 
 def buildJsonParser(): Parser Value = {
     let ws = skipSpaces();
@@ -225,11 +210,29 @@ def makeStrArray(n: Int): String = {
     bufToString(buf)
 }
 
+def makeFloatArray(n: Int): String = {
+    let buf = bufNew();
+    bufPushStr(buf, "[");
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        if (idx > 0) bufPushStr(buf, ",") else ();
+        if (idx % 3 == 0) bufPushStr(buf, "-") else ();
+        bufPushStr(buf, intToStr(idx * 17 + 3));
+        bufPushStr(buf, ".25");
+        cellSet(i, idx + 1)
+    };
+    bufPushStr(buf, "]");
+    bufToString(buf)
+}
+
 def main(): Void = {
     let strArr = makeStrArray(1000);
+    let fltArr = makeFloatArray(1000);
     let pArrList = between(skipByte(91), skipByte(93), sepBy(quotedString(), skipByte(44)));
     let pArrVec = between(skipByte(91), skipByte(93), sepByVec(quotedString(), skipByte(44)));
     let pArrSpanVec = between(skipByte(91), skipByte(93), sepByVec(quotedStringSpan(), skipByte(44)));
+    let pFltVec = between(skipByte(91), skipByte(93), sepByVec(floatLit(), skipByte(44)));
     let _ = bench("std.json 1000 strs", () -> {
         let _ = blackBox(jsonParse(blackBox(strArr)));
         ()
@@ -244,6 +247,14 @@ def main(): Void = {
     });
     let _ = bench("parsec zero-copy Span Vec 1000 strs", () -> {
         let _ = blackBox(parse(pArrSpanVec, blackBox(strArr)));
+        ()
+    });
+    let _ = bench("std.json 1000 floats", () -> {
+        let _ = blackBox(jsonParse(blackBox(fltArr)));
+        ()
+    });
+    let _ = bench("parsec sepByVec 1000 floats", () -> {
+        let _ = blackBox(parse(pFltVec, blackBox(fltArr)));
         ()
     });
 
