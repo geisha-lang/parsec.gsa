@@ -1333,5 +1333,61 @@ def main(): Void = {
         Err(_) -> assertEqStr("dual_snap_many_complete", "2:false", "err"),
     };
 
+    // (n) v0.3.1 regression checks:
+    //     1. Strict O(1) `pushToken` / `curSave` / `curRestore` / `curMoved` at depth 512 (`describeTok` called 0 times!)
+    //     2. `withHint` / `label` / `expect` preserve the winning branch's explicit `endOffset` & `nearText` at equal failure offset
+    let descCalls = cellNew(0);
+    let deepCur = newTokCursor(
+        "x",
+        arrayFreeze(arrayNew(1, dsWord("x"))),
+        "f",
+        1,
+        (_: String) -> {
+            cellSet(descCalls, cellGet(descCalls) + 1);
+            "identifier"
+        }
+    );
+    let dk = cellNew(0);
+    while (cellGet(dk) < 512) {
+        pushToken(deepCur, dsWord("p"));
+        cellSet(dk, cellGet(dk) + 1)
+    };
+    let deepSnap = curSave(deepCur);
+    curRestore(deepCur, deepSnap);
+    cellSet(descCalls, 0);
+    let deepMoved0 = curMoved(deepCur, deepSnap);
+    let _ = bumpTok(deepCur);
+    pushToken(deepCur, dsWord("q"));
+    let deepMoved1 = curMoved(deepCur, deepSnap);
+    assertEqStr(
+        "o1_depth512_zero_describe",
+        "0:false:true",
+        intToStr(cellGet(descCalls)) + ":" + (if (deepMoved0) "true" else "false") + ":" + (if (deepMoved1) "true" else "false")
+    );
+
+    let hrA: ByteParser Int = (q: ByteCursor) -> failSpan(q, spanFile(1, 0, 4), "whole word", "word hint");
+    let hrB: ByteParser Int = (q: ByteCursor) -> failSpan(q, spanFile(1, 0, 2), "prefix", "");
+    let hrAlt: ByteParser Int = backtrack(hrA) <|> hrB;
+    let hrCurPlain = newByteCursor("word", "file", 1);
+    let _ = hrAlt(hrCurPlain);
+    let hrErrPlain = finishErrorFor(hrCurPlain);
+    let hrCurHint = newByteCursor("word", "file", 1);
+    let _ = withHint(hrAlt, "outer hint")(hrCurHint);
+    let hrErrHint = finishErrorFor(hrCurHint);
+    let hrCurLbl = newByteCursor("word", "file", 1);
+    let _ = label(hrAlt, "statement")(hrCurLbl);
+    let hrErrLbl = finishErrorFor(hrCurLbl);
+    let hrCurExp = newByteCursor("word", "file", 1);
+    let _ = expect(hrCurExp, hrAlt, "statement", "outer hint");
+    let hrErrExp = finishErrorFor(hrCurExp);
+    assertEqStr(
+        "withHint_preserves_winning_span",
+        "whole word:0:4:word:word hint|whole word:0:4:word:outer hint|statement:0:4:word:word hint|statement:0:4:word:outer hint",
+        hrErrPlain.expected + ":" + intToStr(hrErrPlain.offset) + ":" + intToStr(hrErrPlain.endOffset) + ":" + hrErrPlain.nearText + ":" + hrErrPlain.hint
+        + "|" + hrErrHint.expected + ":" + intToStr(hrErrHint.offset) + ":" + intToStr(hrErrHint.endOffset) + ":" + hrErrHint.nearText + ":" + hrErrHint.hint
+        + "|" + hrErrLbl.expected + ":" + intToStr(hrErrLbl.offset) + ":" + intToStr(hrErrLbl.endOffset) + ":" + hrErrLbl.nearText + ":" + hrErrLbl.hint
+        + "|" + hrErrExp.expected + ":" + intToStr(hrErrExp.offset) + ":" + intToStr(hrErrExp.endOffset) + ":" + hrErrExp.nearText + ":" + hrErrExp.hint
+    );
+
     printLn("parsec v0.3 spec: all assertions passed!")
 }

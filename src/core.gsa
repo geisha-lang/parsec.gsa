@@ -382,7 +382,7 @@ def curOverrideExpectedAt(s: s, entryOff: Int, expected: String): Void = {
             errHint: m.errHint,
             furthestExpected: if (updateFurthest) expected else m.furthestExpected,
             furthestHint: if (entryOff > m.furthestPos) m.errHint else m.furthestHint,
-            aux: if (updateFurthest) syncAuxFurthestToErr(m.aux) else m.aux,
+            aux: if (entryOff > m.furthestPos) syncAuxFurthestToErr(m.aux) else m.aux,
         })
     } else ()
 }
@@ -403,7 +403,7 @@ def curOverrideHintAt(s: s, entryOff: Int, hint: String): Void = {
             errHint: hint,
             furthestExpected: if (entryOff > m.furthestPos) m.errExpected else m.furthestExpected,
             furthestHint: if (updateFurthest) hint else m.furthestHint,
-            aux: if (updateFurthest) syncAuxFurthestToErr(m.aux) else m.aux,
+            aux: if (entryOff > m.furthestPos) syncAuxFurthestToErr(m.aux) else m.aux,
         })
     } else ()
 }
@@ -424,7 +424,7 @@ def curOverrideBothAt(s: s, entryOff: Int, expected: String, hint: String): Void
             errHint: hint,
             furthestExpected: if (updateFurthest) expected else m.furthestExpected,
             furthestHint: if (updateFurthest) hint else m.furthestHint,
-            aux: if (updateFurthest) syncAuxFurthestToErr(m.aux) else m.aux,
+            aux: if (entryOff > m.furthestPos) syncAuxFurthestToErr(m.aux) else m.aux,
         })
     } else ()
 }
@@ -583,30 +583,6 @@ def allocCursorStamp(s: TokCursor t): Int64 = {
     next
 }
 
-def sameInt64List(xs: List Int64, ys: List Int64): Bool = match (xs, ys) {
-    (Nil, Nil) -> true,
-    (Cons(x, xr), Cons(y, yr)) -> x == y && sameInt64List(xr, yr),
-    _ -> false,
-}
-
-def sameLenEntriesStamps(ps: List (TokEntry t), sts: List Int64): Bool = match (ps, sts) {
-    (Nil, Nil) -> true,
-    (Cons(_, pr), Cons(_, sr)) -> sameLenEntriesStamps(pr, sr),
-    _ -> false,
-}
-
-def synthCursorStampsLoop(s: TokCursor t, n: Int, acc: List Int64): List Int64 =
-    if (n <= 0) acc
-    else synthCursorStampsLoop(s, n - 1, Cons(allocCursorStamp(s), acc))
-
-def alignedCursorStamps(s: TokCursor t, ps: List (TokEntry t), sts: List Int64): List Int64 =
-    match ps {
-        Nil -> Nil,
-        _ ->
-            if (sameLenEntriesStamps(ps, sts)) sts
-            else synthCursorStampsLoop(s, listLen(ps), Nil),
-    }
-
 def popOneCursorStamp(s: TokCursor t): Void = match cellGet(s.pushStamps) {
     Cons(_, rest) -> cellSet(s.pushStamps, rest),
     Nil -> (),
@@ -659,49 +635,33 @@ def tokCurOffsetNow(s: TokCursor t): Int = match cellGet(s.pushed) {
     },
 }
 
-def samePushedEntries(descFn: t -> String, xs: List (TokEntry t), ys: List (TokEntry t)): Bool = match (xs, ys) {
-    (Nil, Nil) -> true,
-    (Cons(x, xr), Cons(y, yr)) ->
-        x.span == y.span
-        && x.hadNewline == y.hadNewline
-        && descFn(x.kind) == descFn(y.kind)
-        && samePushedEntries(descFn, xr, yr),
-    _ -> false,
-}
-
 pub instance Cursor (TokCursor t)(TokSnap t) {
-    def curSave(s: TokCursor t): TokSnap t = {
-        let ps = cellGet(s.pushed);
-        let sts = match ps {
-            Nil -> Nil,
-            _ -> {
-                let rawSts = cellGet(s.pushStamps);
-                if (sameLenEntriesStamps(ps, rawSts)) rawSts
-                else {
-                    let fresh = synthCursorStampsLoop(s, listLen(ps), Nil);
-                    cellSet(s.pushStamps, fresh);
-                    fresh
-                }
-            },
-        };
-        TokSnap {
-            idx: cellGet(s.idx),
-            lastEnd: cellGet(s.lastEnd),
-            pushed: ps,
-            stamps: sts,
-        }
+    def curSave(s: TokCursor t): TokSnap t = TokSnap {
+        idx: cellGet(s.idx),
+        lastEnd: cellGet(s.lastEnd),
+        pushed: cellGet(s.pushed),
+        stamps: cellGet(s.pushStamps),
     }
     def curRestore(s: TokCursor t, snap: TokSnap t): Void = {
         cellSet(s.idx, snap.idx);
         cellSet(s.lastEnd, snap.lastEnd);
         cellSet(s.pushed, snap.pushed);
-        cellSet(s.pushStamps, alignedCursorStamps(s, snap.pushed, snap.stamps))
+        cellSet(s.pushStamps, snap.stamps)
     }
     def curMoved(s: TokCursor t, snap: TokSnap t): Bool =
-        cellGet(s.idx) != snap.idx
-        || cellGet(s.lastEnd) != snap.lastEnd
-        || !sameInt64List(cellGet(s.pushStamps), snap.stamps)
-        || !samePushedEntries(s.describeTok, cellGet(s.pushed), snap.pushed)
+        if (cellGet(s.idx) != snap.idx || cellGet(s.lastEnd) != snap.lastEnd) true
+        else match (cellGet(s.pushStamps), snap.stamps) {
+            (Cons(cs, _), Cons(ss, _)) -> cs != ss,
+            (Nil, Nil) -> match (cellGet(s.pushed), snap.pushed) {
+                (Nil, Nil) -> false,
+                (Cons(ce, _), Cons(se, _)) -> {
+                    let descFn = s.describeTok;
+                    ce.span != se.span || ce.hadNewline != se.hadNewline || descFn(ce.kind) != descFn(se.kind)
+                },
+                _ -> true,
+            },
+            _ -> true,
+        }
     def curOffset(s: TokCursor t): Int = tokCurOffsetNow(s)
     def curLastEnd(s: TokCursor t): Int = cellGet(s.lastEnd)
     def curHadNewline(s: TokCursor t): Bool = match cellGet(s.pushed) {
@@ -2345,10 +2305,8 @@ pub def peekNthTok(s: TokCursor t, k: Int): Option (TokEntry t) =
 ///
 /// Ideal for context-sensitive splitting of `>>` into `>` + `>` when closing nested generic types.
 pub def pushToken(s: TokCursor t, entry: TokEntry t): Void = {
-    let ps = cellGet(s.pushed);
-    let baseSts = alignedCursorStamps(s, ps, cellGet(s.pushStamps));
-    cellSet(s.pushStamps, Cons(allocCursorStamp(s), baseSts));
-    cellSet(s.pushed, Cons(entry, ps))
+    cellSet(s.pushStamps, Cons(allocCursorStamp(s), cellGet(s.pushStamps)));
+    cellSet(s.pushed, Cons(entry, cellGet(s.pushed)))
 }
 
 /// Consume and return the next `TokEntry t`, or fail at EOF.
