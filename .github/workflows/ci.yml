@@ -26,14 +26,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang & Wasm32 toolchain (Linux)
+      - name: Install Clang, Wasm32 & Z3 toolchain (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang lld xz-utils curl ca-certificates
+          sudo apt-get install -y clang lld xz-utils curl ca-certificates z3
 
-      - name: Install LLVM/Wasm32 toolchain (macOS)
+      - name: Install LLVM, Wasm32 & Z3 toolchain (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -42,6 +42,7 @@ jobs:
           brew list llvm >/dev/null 2>&1 || brew install llvm
           brew list lld >/dev/null 2>&1 || brew install lld
           command -v xz >/dev/null 2>&1 || brew install xz
+          command -v z3 >/dev/null 2>&1 || brew install z3
 
       - name: Resolve Geisha compiler commit
         id: geisha-rev
@@ -63,7 +64,10 @@ jobs:
             export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
           fi
           SRC="$(mktemp -d)"
-          git clone --depth 1 https://github.com/geisha-lang/geisha.gsa.git "$SRC"
+          git -C "$SRC" init
+          git -C "$SRC" remote add origin https://github.com/geisha-lang/geisha.gsa.git
+          git -C "$SRC" fetch --depth 1 origin "${{ steps.geisha-rev.outputs.sha }}"
+          git -C "$SRC" checkout --detach FETCH_HEAD
           make -C "$SRC" runtime wasm-runtime stage1 stage2
           mkdir -p "$HOME/.geisha/bin" "$HOME/.geisha/lib"
           cp "$SRC/build/geisha2" "$HOME/.geisha/bin/geisha"
@@ -81,13 +85,16 @@ jobs:
             echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
           fi
 
-      - name: Typecheck, docs, full test suite & Wasm32 smoke build
+      - name: Typecheck, static verify, docs, full test suite & Wasm32 smoke build
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           geisha check
+          geisha verify
+          geisha verify --pkg parsec=src --src-root src tests/spec.gsa
           geisha doc parsec >/dev/null
           geisha test
+          geisha test --release
           cat > /tmp/parsec_wasm_smoke.gsa << 'EOF'
           use std.result.{Ok, Err}
           use parsec.{parse, decInt, skipSymbol, lexeme, value, chainl1}
