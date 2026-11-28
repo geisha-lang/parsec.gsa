@@ -608,11 +608,52 @@ verified def scanWhileLoop(src: String, len: Int, pred: Int -> Bool, i: Int): In
         } else if (r >= i && r <= len) r else len
     }
 
+def scanWhileCursor(s: ByteCursor, pred: Int -> Bool, start: Int): Int =
+    if (start < 0) {
+        cellSet(s.pos, 0);
+        scanWhileCursor(s, pred, 0)
+    } else {
+        let src = s.src;
+        let len = s.len;
+        if (start >= len) start
+        else {
+            let doneCell = cellNew(false);
+            while (!cellGet(doneCell) && cellGet(s.pos) < len) {
+                let p = cellGet(s.pos);
+                if (p >= 0 && len >= 16 && p <= len - 16) {
+                    if (!pred(strByteAt(src, p))) { cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 1))) { cellSet(s.pos, p + 1); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 2))) { cellSet(s.pos, p + 2); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 3))) { cellSet(s.pos, p + 3); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 4))) { cellSet(s.pos, p + 4); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 5))) { cellSet(s.pos, p + 5); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 6))) { cellSet(s.pos, p + 6); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 7))) { cellSet(s.pos, p + 7); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 8))) { cellSet(s.pos, p + 8); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 9))) { cellSet(s.pos, p + 9); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 10))) { cellSet(s.pos, p + 10); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 11))) { cellSet(s.pos, p + 11); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 12))) { cellSet(s.pos, p + 12); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 13))) { cellSet(s.pos, p + 13); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 14))) { cellSet(s.pos, p + 14); cellSet(doneCell, true) }
+                    else if (!pred(strByteAt(src, p + 15))) { cellSet(s.pos, p + 15); cellSet(doneCell, true) }
+                    else cellSet(s.pos, p + 16)
+                } else if (p >= 0 && p < len) {
+                    if (pred(strByteAt(src, p))) cellSet(s.pos, p + 1)
+                    else cellSet(doneCell, true)
+                } else {
+                    cellSet(doneCell, true)
+                }
+            };
+            cellGet(s.pos)
+        }
+    }
+
 /// Consume zero or more bytes satisfying `pred` and return an O(1) slice.
 pub def takeWhile(pred: Int -> Bool): ByteParser String =
     (s: ByteCursor) -> {
         let start = cellGet(s.pos);
-        let end = scanWhileLoop(s.src, s.len, pred, start);
+        let end = scanWhileCursor(s, pred, start);
         cellSet(s.pos, end);
         Ok(ptrSliceFromStr(s.src, start, end - start))
     }
@@ -621,7 +662,7 @@ pub def takeWhile(pred: Int -> Bool): ByteParser String =
 pub def takeWhile1(pred: Int -> Bool, expected: String): ByteParser String =
     (s: ByteCursor) -> {
         let start = cellGet(s.pos);
-        let end = scanWhileLoop(s.src, s.len, pred, start);
+        let end = scanWhileCursor(s, pred, start);
         if (end == start) byteFail(s, expected)
         else {
             cellSet(s.pos, end);
@@ -633,7 +674,7 @@ pub def takeWhile1(pred: Int -> Bool, expected: String): ByteParser String =
 pub def skipWhile(pred: Int -> Bool): ByteParser Void =
     (s: ByteCursor) -> {
         let start = cellGet(s.pos);
-        let end = scanWhileLoop(s.src, s.len, pred, start);
+        let end = scanWhileCursor(s, pred, start);
         if (end != start) cellSet(s.pos, end) else ();
         Ok(())
     }
@@ -642,7 +683,7 @@ pub def skipWhile(pred: Int -> Bool): ByteParser Void =
 pub def skipWhile1(pred: Int -> Bool, expected: String): ByteParser Void =
     (s: ByteCursor) -> {
         let start = cellGet(s.pos);
-        let end = scanWhileLoop(s.src, s.len, pred, start);
+        let end = scanWhileCursor(s, pred, start);
         if (end == start) byteFail(s, expected)
         else {
             cellSet(s.pos, end);
