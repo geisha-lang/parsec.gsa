@@ -1,35 +1,31 @@
-/// High-performance, Geisha-idiomatic parser combinators (`parsec`).
+/// Geisha-native, compiler-grade parser combinators (`parsec` v0.2).
 ///
 /// Design highlights:
-/// - **Geisha HKT flavor**: `Parser` implements `Functor`, `Applicative`, and `Monad` from
-///   `std.control` (enabling `(<$>)`, `(<*>)`, `(>>=)`, `(>>)`), alongside `(<|>)`, `(<*)`,
-///   `(*>)`, `(<?>)`, and `(<$)`.
-/// - **Zero-allocation hot path**: parsing runs over a compact 4-word `ParseState` cursor
-///   allocated once per parse. Hot loops use self-tail-recursive register loops (zero `Cell`
-///   allocations), unit/constant parsers reuse pre-boxed `Option` singletons, wrapper
-///   combinators (`lexeme`, `between`, `<*`, `<|>`, `label`, `cut`, `peek`) forward `Option`
-///   results without re-boxing, and failure records `(offset, expected)` in-place with zero
-///   allocations. Line/column numbers and compact 1D diagnostics (`formatParseError`) are
-///   computed lazily only when the top-level parse fails.
-/// - **Byte-loop leaf scanners & O(1) dispatch**: `skipSpaces`, `takeWhile`, `tag`, `ident`,
-///   `decInt`, `decInt64`, `quotedString`, `oneOf`, and `byteTable` run tight register loops or
-///   precomputed ASCII lookup tables with zero per-byte closures or intermediate lists.
-/// - **Tail-recursive repetition & streaming folds**: `manyVec`, `sepByVec`, `skipMany`,
-///   `foldMany`, and `chainl1` run in constant stack space via self-TCO and respect `cut`.
-///
-/// Operator precedence note (Geisha infix rules):
-/// `(<$>)`, `(<*>)`, `(<*)`, `(<|>)`, `(<?>)`, `(<$)`, `(>>=)` all share precedence 5
-/// (left-associative), while `(*>)` has precedence 12 (starts with `*`). Parenthesize when
-/// mixing `(*>)` with `<$>`/`<*>` or when writing `<|>` before `<$>`.
+/// - **Direct-style `?` unified with combinators**: `Parser s a` is a transparent function alias
+///   `s -> Result a ParseFail` where both `ParseFail(Int)` and `Result a ParseFail` unbox to CPU
+///   registers (zero heap allocation on both `Ok` and `Err`). Multi-step grammar rules are plain
+///   `def` functions using Geisha's built-in `?` operator and ordinary mutual recursion — zero
+///   Haskell-style `<$>`/`<*>`/`*>`/`<*`/`>>=` currying or `MkParser` wrappers — while `(<|>)`,
+///   `sepByVec`, `between`, `opt`, `manyVec`, `pratt`, and `recover` compose parsers cleanly.
+/// - **Dual-cursor architecture (`Cursor s snap | s -> snap`)**: one orthogonal combinator set
+///   runs identically over `ByteCursor` (zero-copy UTF-8/byte scanning with SIMD & Clinger fast
+///   paths) and `TokCursor t` (pre-lexed `ImmArray (TokEntry t)` streams with `hadNewline` layout
+///   flags and snapshot-safe `pushToken` splitting for nested generics like `>>` -> `>` + `>`).
+/// - **Dynamic Pratt precedence engine**: `pratt` / `prattInfix` / `prattPrec` handle prefix
+///   unary operators, newline-sensitive postfix chains (`f(args)`, `.field`, `?`), and runtime-
+///   queried `1..N` precedence + left/right associativity in a single register tail loop.
+/// - **1D Geisha diagnostics with `hint:` & multi-error `recover`**: failures record `(offset,
+///   expected, hint)` in-place in an unboxed 64-byte `CursorCtx`; `formatParseError` renders
+///   Geisha's `file:line:col: error[parse]: ...` + `near:` + `line N:` + `hint:` format, and
+///   `recover` synchronizes to statement/declaration boundaries to collect multiple errors.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.list.{listRev, listLen}
+use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecLen, vecGet, vecGetOr}
 use std.buf.{StringBuf, bufNew, bufPushByte, bufPushStr, bufToString}
 use std.str.{intToStr, parseFloat}
 use std.char.{isDigitByte, isIdentStartByte, isIdentContByte}
-use std.control.{Functor, Applicative, Monad}
 use std.bits.trailingZeros
 use std.simd.{
     U8x16, U8x32, splat, simdLoadStr,
@@ -39,194 +35,306 @@ use std.simd.{
 }
 
 // ============================================================================
-// Core Types: Span, ParseError, ParseState, Parser
+// Core Types: Span, Spanned, ParseFail, ParseError, Parser
 // ============================================================================
 
-/// Half-open byte span `[start, end)` within the input string.
+/// Half-open byte span `[start, end)` within a source file (`fileId`), unboxed in 12 bytes.
 pub data Span {
-    Span { start: Int, end: Int },
+    Span { fileId: Int, start: Int, end: Int },
 }
 
 pub instance Eq Span {
-    def (==)(a, b) = a.start == b.start && a.end == b.end
-    def (!=)(a, b) = !(a == b)
+    def (==)(a: Span, b: Span): Bool = a.fileId == b.fileId && a.start == b.start && a.end == b.end
+    def (!=)(a: Span, b: Span): Bool = !(a == b)
 }
 
-/// A parsed value paired with its half-open byte `Span`.
+/// Construct a `Span` in the default file (`fileId = 0`).
+pub def spanNew(start: Int, end: Int): Span =
+    Span { fileId: 0, start: start, end: end }
+
+/// Construct a `Span` with an explicit `fileId`.
+pub def spanFile(fileId: Int, start: Int, end: Int): Span =
+    Span { fileId: fileId, start: start, end: end }
+
+/// Smallest `Span` covering both `a` and `b` (preserving `a.fileId`).
+pub def unionSpan(a: Span, b: Span): Span = Span {
+    fileId: a.fileId,
+    start: if (a.start <= b.start) a.start else b.start,
+    end: if (a.end >= b.end) a.end else b.end,
+}
+
+/// A parsed value paired with its source `Span`.
 pub data Spanned a {
     Spanned { span: Span, value: a },
 }
 
-/// Rich parse error constructed lazily only when top-level parsing fails.
+/// Unboxed failure marker carrying the byte offset where parsing failed (`4B` in register).
+pub data ParseFail {
+    ParseFail(Int),
+}
+
+pub instance Eq ParseFail {
+    def (==)(a, b) = match (a, b) {
+        (ParseFail(x), ParseFail(y)) -> x == y,
+    }
+    def (!=)(a, b) = !(a == b)
+}
+
+/// Rich 1D diagnostic constructed lazily on failure or `recover` synchronization.
 pub data ParseError {
     ParseError {
         source: String,
+        fileId: Int,
         offset: Int,
+        endOffset: Int,
         line: Int,
         col: Int,
         expected: String,
         found: String,
+        nearText: String,
         lineText: String,
+        hint: String,
     },
 }
 
 pub instance Eq ParseError {
-    def (==)(a, b) =
+    def (==)(a: ParseError, b: ParseError): Bool =
         a.source == b.source
+        && a.fileId == b.fileId
         && a.offset == b.offset
+        && a.endOffset == b.endOffset
         && a.line == b.line
         && a.col == b.col
         && a.expected == b.expected
         && a.found == b.found
+        && a.nearText == b.nearText
         && a.lineText == b.lineText
-    def (!=)(a, b) = !(a == b)
+        && a.hint == b.hint
+    def (!=)(a: ParseError, b: ParseError): Bool = !(a == b)
 }
 
-data StateMeta {
-    StateMeta {
+/// Shared 64-byte unboxed diagnostic & commitment state held in a single `Cell` per cursor.
+pub data CursorCtx {
+    CursorCtx {
+        fileId: Int,
         committed: Bool,
+        nl: Bool,
         errPos: Int,
         furthestPos: Int,
+        sourceName: String,
         errExpected: String,
+        errHint: String,
         furthestExpected: String,
+        furthestHint: String,
+        diagsRev: List ParseError,
     },
 }
 
-/// Compact mutable parsing cursor shared across a parse run (2 nursery cells total).
-///
-/// Exposed so performance-critical leaf parsers can use `mkParser` + `state*`
-/// primitives directly while composing seamlessly with algebraic combinators.
-pub data ParseState {
-    ParseState {
+/// Unified cursor interface enabling combinators to run over both `ByteCursor` and `TokCursor t`.
+pub concept Cursor s snap | s -> snap {
+    def curSave(s: s): snap
+    def curRestore(s: s, snap: snap): Void
+    def curMoved(s: s, snap: snap): Bool
+    def curOffset(s: s): Int
+    def curLastEnd(s: s): Int
+    def curHadNewline(s: s): Bool
+    def curAtEnd(s: s): Bool
+    def curAdvanceOne(s: s): Void
+    def curCtx(s: s): Cell CursorCtx
+    def curDescribeAt(s: s, offset: Int): (Int, String, String, String)
+}
+
+/// Mutable byte-level cursor over a UTF-8 / ASCII `String` (32B unboxed, 2 nursery cells).
+pub data ByteCursor {
+    ByteCursor {
         src: String,
         len: Int,
         pos: Cell Int,
-        meta: Cell StateMeta,
+        ctx: Cell CursorCtx,
     },
 }
 
-/// A parser producing a value of type `a` over a UTF-8 / byte `String` cursor.
-pub data Parser a {
-    MkParser(ParseState -> Option a),
+/// A lexed token with its exact byte `Span` and whether a `\n` preceded it.
+pub data TokEntry t {
+    TokEntry {
+        kind: t,
+        span: Span,
+        hadNewline: Bool,
+    },
 }
 
-def isCommitted(st: ParseState): Bool = {
-    let m = cellGet(st.meta);
+/// Mutable token-stream cursor over an `ImmArray (TokEntry t)` with snapshot-safe `pushToken`.
+pub data TokCursor t {
+    TokCursor {
+        src: String,
+        tokens: ImmArray (TokEntry t),
+        count: Int,
+        idx: Cell Int,
+        lastEnd: Cell Int,
+        pushed: Cell (List (TokEntry t)),
+        ctx: Cell CursorCtx,
+        describeTok: t -> String,
+    },
+}
+
+/// A Geisha-native parser over cursor `s` returning an unboxed `Result a ParseFail`.
+pub type Parser s a = s -> Result a ParseFail
+
+/// Parser operating directly on a `ByteCursor`.
+pub type ByteParser a = Parser ByteCursor a
+
+/// Parser operating on a `TokCursor t`.
+pub type TokParser t a = Parser (TokCursor t) a
+
+// ============================================================================
+// Internal CursorCtx & Diagnostic Helpers
+// ============================================================================
+
+def newCursorCtx(sourceName: String, fileId: Int): Cell CursorCtx =
+    cellNew(CursorCtx {
+        fileId: fileId,
+        committed: false,
+        nl: false,
+        errPos: 0,
+        furthestPos: -1,
+        sourceName: sourceName,
+        errExpected: "valid input",
+        errHint: "",
+        furthestExpected: "valid input",
+        furthestHint: "",
+        diagsRev: Nil,
+    })
+
+def ctxIsCommitted(ctxCell: Cell CursorCtx): Bool = {
+    let m = cellGet(ctxCell);
     m.committed
 }
 
-def clearCommitted(st: ParseState): Void = {
-    let m = cellGet(st.meta);
-    if (m.committed) {
-        cellSet(st.meta, StateMeta {
-            committed: false,
-            errPos: m.errPos,
-            furthestPos: m.furthestPos,
-            errExpected: m.errExpected,
-            furthestExpected: m.furthestExpected,
-        })
-    } else ()
-}
-
-def setCommitted(st: ParseState, flag: Bool): Void = {
-    let m = cellGet(st.meta);
+def ctxSetCommitted(ctxCell: Cell CursorCtx, flag: Bool): Void = {
+    let m = cellGet(ctxCell);
     if (m.committed != flag) {
-        cellSet(st.meta, StateMeta {
+        cellSet(ctxCell, CursorCtx {
+            fileId: m.fileId,
             committed: flag,
+            nl: m.nl,
             errPos: m.errPos,
             furthestPos: m.furthestPos,
+            sourceName: m.sourceName,
             errExpected: m.errExpected,
+            errHint: m.errHint,
             furthestExpected: m.furthestExpected,
+            furthestHint: m.furthestHint,
+            diagsRev: m.diagsRev,
         })
     } else ()
 }
 
-// ============================================================================
-// Low-Level ParseState Accessors (for custom zero-overhead leaf parsers)
-// ============================================================================
-
-/// Construct a `Parser a` from a raw `ParseState -> Option a` function.
-pub def mkParser(f: ParseState -> Option a): Parser a = MkParser(f)
-
-/// Underlying input string of the cursor.
-pub def stateSrc(st: ParseState): String = st.src
-
-/// Total byte length of the input string.
-pub def stateLen(st: ParseState): Int = st.len
-
-/// Current byte offset of the cursor.
-pub def statePos(st: ParseState): Int = cellGet(st.pos)
-
-/// Set the cursor byte offset directly.
-pub def stateSetPos(st: ParseState, nextPos: Int): Void = cellSet(st.pos, nextPos)
-
-/// Peek the next byte (`0..255`), or `-1` at end-of-input.
-pub def statePeek(st: ParseState): Int = {
-    let i = cellGet(st.pos);
-    if (i >= st.len) -1 else strByteAt(st.src, i)
+def ctxSetNl(ctxCell: Cell CursorCtx, nlFlag: Bool): Void = {
+    let m = cellGet(ctxCell);
+    if (m.nl != nlFlag) {
+        cellSet(ctxCell, CursorCtx {
+            fileId: m.fileId,
+            committed: m.committed,
+            nl: nlFlag,
+            errPos: m.errPos,
+            furthestPos: m.furthestPos,
+            sourceName: m.sourceName,
+            errExpected: m.errExpected,
+            errHint: m.errHint,
+            furthestExpected: m.furthestExpected,
+            furthestHint: m.furthestHint,
+            diagsRev: m.diagsRev,
+        })
+    } else ()
 }
 
-/// Consume and return the next byte (`0..255`), or `-1` at end-of-input.
-pub def stateBump(st: ParseState): Int = {
-    let i = cellGet(st.pos);
-    if (i >= st.len) -1
-    else {
-        cellSet(st.pos, i + 1);
-        strByteAt(st.src, i)
-    }
-}
-
-/// Record a zero-allocation failure at the current cursor offset and return `None`.
-pub def stateFail(st: ParseState, expected: String): Option a = {
-    let p = cellGet(st.pos);
-    let m = cellGet(st.meta);
-    let updateFurthest = p >= m.furthestPos;
-    cellSet(st.meta, StateMeta {
+def ctxFailAt(ctxCell: Cell CursorCtx, offset: Int, expected: String, hint: String): Result a ParseFail = {
+    let m = cellGet(ctxCell);
+    let strictlyFurther = offset > m.furthestPos;
+    let samePos = offset == m.furthestPos;
+    let updateFurthest = strictlyFurther || (samePos && (strLen(hint) > 0 || strLen(m.furthestHint) == 0));
+    let nextFurthestHint =
+        if (strictlyFurther) hint
+        else if (samePos) {
+            if (strLen(hint) > 0) hint else m.furthestHint
+        } else m.furthestHint;
+    cellSet(ctxCell, CursorCtx {
+        fileId: m.fileId,
         committed: m.committed,
-        errPos: p,
-        furthestPos: if (updateFurthest) p else m.furthestPos,
-        errExpected: expected,
-        furthestExpected: if (updateFurthest) expected else m.furthestExpected,
-    });
-    None
-}
-
-/// Record a zero-allocation failure at an explicit byte offset and return `None`.
-pub def stateFailAt(st: ParseState, offset: Int, expected: String): Option a = {
-    let m = cellGet(st.meta);
-    let updateFurthest = offset >= m.furthestPos;
-    cellSet(st.meta, StateMeta {
-        committed: m.committed,
+        nl: m.nl,
         errPos: offset,
         furthestPos: if (updateFurthest) offset else m.furthestPos,
+        sourceName: m.sourceName,
         errExpected: expected,
+        errHint: hint,
         furthestExpected: if (updateFurthest) expected else m.furthestExpected,
+        furthestHint: nextFurthestHint,
+        diagsRev: m.diagsRev,
     });
-    None
+    Err(ParseFail(offset))
 }
 
-/// Mark the current branch as committed (`cut`), preventing outer `<|>` / `choice`
-/// / `many` / `optional` from backtracking past this point.
-pub def stateCut(st: ParseState): Void = setCommitted(st, true)
-
-// ============================================================================
-// Running Parsers & Compact 1D Diagnostics
-// ============================================================================
-
-def newState(src: String): ParseState = ParseState {
-    src: src,
-    len: strLen(src),
-    pos: cellNew(0),
-    meta: cellNew(StateMeta {
-        committed: false,
-        errPos: 0,
-        furthestPos: -1,
-        errExpected: "valid input",
-        furthestExpected: "valid input",
-    }),
+def ctxOverrideExpectedAt(ctxCell: Cell CursorCtx, entryOff: Int, expected: String): Void = {
+    let m = cellGet(ctxCell);
+    if (m.errPos == entryOff) {
+        let updateFurthest = entryOff >= m.furthestPos;
+        cellSet(ctxCell, CursorCtx {
+            fileId: m.fileId,
+            committed: m.committed,
+            nl: m.nl,
+            errPos: m.errPos,
+            furthestPos: if (updateFurthest) entryOff else m.furthestPos,
+            sourceName: m.sourceName,
+            errExpected: expected,
+            errHint: m.errHint,
+            furthestExpected: if (updateFurthest) expected else m.furthestExpected,
+            furthestHint: if (entryOff > m.furthestPos) m.errHint else m.furthestHint,
+            diagsRev: m.diagsRev,
+        })
+    } else ()
 }
 
-def describeFound(src: String, len: Int, offset: Int): String =
+def ctxOverrideHintAt(ctxCell: Cell CursorCtx, entryOff: Int, hint: String): Void = {
+    let m = cellGet(ctxCell);
+    if (m.errPos == entryOff) {
+        let updateFurthest = entryOff >= m.furthestPos;
+        cellSet(ctxCell, CursorCtx {
+            fileId: m.fileId,
+            committed: m.committed,
+            nl: m.nl,
+            errPos: m.errPos,
+            furthestPos: if (updateFurthest) entryOff else m.furthestPos,
+            sourceName: m.sourceName,
+            errExpected: m.errExpected,
+            errHint: hint,
+            furthestExpected: if (entryOff > m.furthestPos) m.errExpected else m.furthestExpected,
+            furthestHint: if (updateFurthest) hint else m.furthestHint,
+            diagsRev: m.diagsRev,
+        })
+    } else ()
+}
+
+def ctxOverrideBothAt(ctxCell: Cell CursorCtx, entryOff: Int, expected: String, hint: String): Void = {
+    let m = cellGet(ctxCell);
+    if (m.errPos == entryOff) {
+        let updateFurthest = entryOff >= m.furthestPos;
+        cellSet(ctxCell, CursorCtx {
+            fileId: m.fileId,
+            committed: m.committed,
+            nl: m.nl,
+            errPos: m.errPos,
+            furthestPos: if (updateFurthest) entryOff else m.furthestPos,
+            sourceName: m.sourceName,
+            errExpected: expected,
+            errHint: hint,
+            furthestExpected: if (updateFurthest) expected else m.furthestExpected,
+            furthestHint: if (updateFurthest) hint else m.furthestHint,
+            diagsRev: m.diagsRev,
+        })
+    } else ()
+}
+
+def describeFoundByte(src: String, len: Int, offset: Int): String =
     if (offset >= len) {
         "end of input"
     } else {
@@ -237,6 +345,27 @@ def describeFound(src: String, len: Int, offset: Int): String =
         else if (b == 39) "\"'\""
         else if (b >= 32 && b <= 126) "'" + ptrSliceFromStr(src, offset, 1) + "'"
         else "byte " + intToStr(b)
+    }
+
+def scanNearEndLoop(src: String, len: Int, limit: Int, i: Int): Int =
+    if (i >= len || i >= limit) i
+    else {
+        let b = strByteAt(src, i);
+        if (b <= 32 || b > 126) i
+        else scanNearEndLoop(src, len, limit, i + 1)
+    }
+
+def extractNearByte(src: String, len: Int, offset: Int): String =
+    if (offset < 0 || offset >= len) ""
+    else {
+        let b0 = strByteAt(src, offset);
+        if (b0 <= 32 || b0 > 126) ""
+        else if (isIdentStartByte(b0) || isDigitByte(b0)) {
+            let end = scanNearEndLoop(src, len, offset + 24, offset + 1);
+            ptrSliceFromStr(src, offset, end - offset)
+        } else {
+            ptrSliceFromStr(src, offset, 1)
+        }
     }
 
 def findLineStartLoop(src: String, offset: Int, i: Int, line: Int, lineStart: Int): (Int, Int) =
@@ -252,42 +381,36 @@ def findLineEndLoop(src: String, len: Int, i: Int): Int =
         else findLineEndLoop(src, len, i + 1)
     }
 
-def buildParseError(source: String, src: String, len: Int, rawOffset: Int, expected: String): ParseError = {
-    let offset = if (rawOffset < 0) 0 else if (rawOffset > len) len else rawOffset;
+def finishErrorFor(s: s): ParseError = {
+    let m = cellGet(curCtx(s));
+    let useErr = m.committed || m.furthestPos < 0;
+    let rawOff = if (useErr) m.errPos else m.furthestPos;
+    let expected = if (useErr) m.errExpected else m.furthestExpected;
+    let hint = if (useErr) m.errHint else m.furthestHint;
+    let (rawEnd, src, found, nearText) = curDescribeAt(s, rawOff);
+    let len = strLen(src);
+    let offset = if (rawOff < 0) 0 else if (rawOff > len) len else rawOff;
+    let endOffset = if (rawEnd < offset) offset else if (rawEnd > len) len else rawEnd;
     let (line, ls) = findLineStartLoop(src, offset, 0, 1, 0);
     let le = findLineEndLoop(src, len, ls);
     let col = (offset - ls) + 1;
     let lineText = ptrSliceFromStr(src, ls, le - ls);
-    let found = describeFound(src, len, offset);
     ParseError {
-        source: source,
+        source: m.sourceName,
+        fileId: m.fileId,
         offset: offset,
+        endOffset: endOffset,
         line: line,
         col: col,
         expected: expected,
         found: found,
+        nearText: nearText,
         lineText: lineText,
+        hint: hint,
     }
 }
 
-def finishError(source: String, st: ParseState): ParseError = {
-    let m = cellGet(st.meta);
-    if (m.committed || m.furthestPos < 0) {
-        buildParseError(source, st.src, st.len, m.errPos, m.errExpected)
-    } else {
-        buildParseError(source, st.src, st.len, m.furthestPos, m.furthestExpected)
-    }
-}
-
-/// Format a `ParseError` in Geisha's compact 1D diagnostic style.
-///
-/// Example:
-/// ```text
-/// config.dsl:2:14: error[parse]: expected ']', found '}'
-///   line 2: [1, 2, 3}
-/// ```
-pub def formatParseError(err: ParseError): String = {
-    let buf = bufNew();
+def appendErrorToBuf(buf: StringBuf, err: ParseError): Void = {
     bufPushStr(buf, err.source);
     bufPushByte(buf, 58);
     bufPushStr(buf, intToStr(err.line));
@@ -297,737 +420,1001 @@ pub def formatParseError(err: ParseError): String = {
     bufPushStr(buf, err.expected);
     bufPushStr(buf, ", found ");
     bufPushStr(buf, err.found);
+    if (strLen(err.nearText) > 0) {
+        bufPushStr(buf, "\n  near: ");
+        bufPushStr(buf, err.nearText)
+    } else ();
     if (strLen(err.lineText) > 0) {
         bufPushStr(buf, "\n  line ");
         bufPushStr(buf, intToStr(err.line));
         bufPushStr(buf, ": ");
         bufPushStr(buf, err.lineText)
     } else ();
+    if (strLen(err.hint) > 0) {
+        bufPushStr(buf, "\n  hint: ");
+        bufPushStr(buf, err.hint)
+    } else ()
+}
+
+/// Format a `ParseError` in Geisha's 1D diagnostic style (`near:`, `line N:`, `hint:`).
+pub def formatParseError(err: ParseError): String = {
+    let buf = bufNew();
+    appendErrorToBuf(buf, err);
     bufToString(buf)
 }
 
-/// Run `p` on `src` with an explicit source name (for diagnostics), requiring full consumption.
-pub def parseNamed(p: Parser a, source: String, src: String): Result a ParseError = match p {
-    MkParser(fp) -> {
-        let st = newState(src);
-        match fp(st) {
-            Some(v) -> {
-                if (cellGet(st.pos) == st.len) {
-                    Ok(v)
-                } else {
-                    let _ = stateFail(st, "end of input");
-                    Err(finishError(source, st))
-                }
+def formatErrorsLoop(buf: StringBuf, errs: Vec ParseError, n: Int, idx: Int): Void =
+    if (idx >= n) ()
+    else {
+        match vecGet(errs, idx) {
+            Some(err) -> {
+                if (idx > 0) bufPushStr(buf, "\n\n") else ();
+                appendErrorToBuf(buf, err)
             },
-            None -> Err(finishError(source, st)),
+            None -> (),
+        };
+        formatErrorsLoop(buf, errs, n, idx + 1)
+    }
+
+/// Format multiple `ParseError`s collected by `parseRecovering` / `parseTokensRecovering`.
+pub def formatParseErrors(errs: Vec ParseError): String = {
+    let buf = bufNew();
+    formatErrorsLoop(buf, errs, vecLen(errs), 0);
+    bufToString(buf)
+}
+
+// ============================================================================
+// Cursor Instances (`ByteCursor` & `TokCursor t`)
+// ============================================================================
+
+pub instance Cursor ByteCursor (Int, Bool) {
+    def curSave(s: ByteCursor): (Int, Bool) = {
+        let m = cellGet(s.ctx);
+        (cellGet(s.pos), m.nl)
+    }
+    def curRestore(s: ByteCursor, snap: (Int, Bool)): Void = {
+        let (p, nlFlag) = snap;
+        cellSet(s.pos, p);
+        ctxSetNl(s.ctx, nlFlag)
+    }
+    def curMoved(s: ByteCursor, snap: (Int, Bool)): Bool = {
+        let (p, _) = snap;
+        cellGet(s.pos) != p
+    }
+    def curOffset(s: ByteCursor): Int = cellGet(s.pos)
+    def curLastEnd(s: ByteCursor): Int = cellGet(s.pos)
+    def curHadNewline(s: ByteCursor): Bool = {
+        let m = cellGet(s.ctx);
+        m.nl
+    }
+    def curAtEnd(s: ByteCursor): Bool = cellGet(s.pos) >= s.len
+    def curAdvanceOne(s: ByteCursor): Void = {
+        let i = cellGet(s.pos);
+        if (i < s.len) cellSet(s.pos, i + 1) else ()
+    }
+    def curCtx(s: ByteCursor): Cell CursorCtx = s.ctx
+    def curDescribeAt(s: ByteCursor, offset: Int): (Int, String, String, String) = {
+        let endOff = if (offset < s.len) offset + 1 else s.len;
+        let found = describeFoundByte(s.src, s.len, offset);
+        let near = extractNearByte(s.src, s.len, offset);
+        (endOff, s.src, found, near)
+    }
+}
+
+def findTokInList(xs: List (TokEntry t), offset: Int): Option (TokEntry t) = match xs {
+    Nil -> None,
+    Cons(e, rest) ->
+        if (e.span.start == offset) Some(e)
+        else findTokInList(rest, offset),
+}
+
+def bsearchTokAt(tokens: ImmArray (TokEntry t), lo: Int, hi: Int, offset: Int): Option (TokEntry t) =
+    if (lo > hi) None
+    else {
+        let mid = lo + ((hi - lo) >>> 1);
+        let e = immArrayGet(tokens, mid);
+        if (e.span.start == offset) Some(e)
+        else if (e.span.start < offset) bsearchTokAt(tokens, mid + 1, hi, offset)
+        else bsearchTokAt(tokens, lo, mid - 1, offset)
+    }
+
+pub instance Cursor (TokCursor t) (Int, Int, List (TokEntry t)) {
+    def curSave(s: TokCursor t): (Int, Int, List (TokEntry t)) =
+        (cellGet(s.idx), cellGet(s.lastEnd), cellGet(s.pushed))
+    def curRestore(s: TokCursor t, snap: (Int, Int, List (TokEntry t))): Void = {
+        let (i, le, ps) = snap;
+        cellSet(s.idx, i);
+        cellSet(s.lastEnd, le);
+        cellSet(s.pushed, ps)
+    }
+    def curMoved(s: TokCursor t, snap: (Int, Int, List (TokEntry t))): Bool = {
+        let (i, le, ps) = snap;
+        cellGet(s.idx) != i || cellGet(s.lastEnd) != le || listLen(cellGet(s.pushed)) != listLen(ps)
+    }
+    def curOffset(s: TokCursor t): Int = match cellGet(s.pushed) {
+        Cons(e, _) -> e.span.start,
+        Nil -> {
+            let i = cellGet(s.idx);
+            if (i < s.count) {
+                let e: TokEntry t = immArrayGet(s.tokens, i);
+                e.span.start
+            } else strLen(s.src)
+        },
+    }
+    def curLastEnd(s: TokCursor t): Int = cellGet(s.lastEnd)
+    def curHadNewline(s: TokCursor t): Bool = match cellGet(s.pushed) {
+        Cons(e, _) -> e.hadNewline,
+        Nil -> {
+            let i = cellGet(s.idx);
+            if (i < s.count) {
+                let e: TokEntry t = immArrayGet(s.tokens, i);
+                e.hadNewline
+            } else false
+        },
+    }
+    def curAtEnd(s: TokCursor t): Bool = match cellGet(s.pushed) {
+        Cons(_, _) -> false,
+        Nil -> cellGet(s.idx) >= s.count,
+    }
+    def curAdvanceOne(s: TokCursor t): Void = match cellGet(s.pushed) {
+        Cons(e, rest) -> {
+            cellSet(s.pushed, rest);
+            cellSet(s.lastEnd, e.span.end)
+        },
+        Nil -> {
+            let i = cellGet(s.idx);
+            if (i < s.count) {
+                let e: TokEntry t = immArrayGet(s.tokens, i);
+                cellSet(s.idx, i + 1);
+                cellSet(s.lastEnd, e.span.end)
+            } else ()
+        },
+    }
+    def curCtx(s: TokCursor t): Cell CursorCtx = s.ctx
+    def curDescribeAt(s: TokCursor t, offset: Int): (Int, String, String, String) = {
+        let len = strLen(s.src);
+        let hit: Option (TokEntry t) = match findTokInList(cellGet(s.pushed), offset) {
+            Some(e) -> Some(e),
+            None -> if (s.count > 0) bsearchTokAt(s.tokens, 0, s.count - 1, offset) else None,
+        };
+        match hit {
+            Some(e) -> {
+                let near =
+                    if (e.span.start >= 0 && e.span.end >= e.span.start && e.span.end <= len)
+                        ptrSliceFromStr(s.src, e.span.start, e.span.end - e.span.start)
+                    else "";
+                let descFn = s.describeTok;
+                (e.span.end, s.src, descFn(e.kind), near)
+            },
+            None -> {
+                let endOff = if (offset < len) offset + 1 else len;
+                let found = describeFoundByte(s.src, len, offset);
+                let near = extractNearByte(s.src, len, offset);
+                (endOff, s.src, found, near)
+            },
         }
+    }
+}
+
+// ============================================================================
+// Cursor Constructors & Top-Level Runners
+// ============================================================================
+
+/// Construct a fresh `ByteCursor` with explicit `source` name and `fileId`.
+pub def newByteCursor(src: String, source: String, fileId: Int): ByteCursor = ByteCursor {
+    src: src,
+    len: strLen(src),
+    pos: cellNew(0),
+    ctx: newCursorCtx(source, fileId),
+}
+
+/// Construct a fresh `TokCursor t` over an `ImmArray (TokEntry t)`.
+pub def newTokCursor(
+    src: String,
+    tokens: ImmArray (TokEntry t),
+    source: String,
+    fileId: Int,
+    describeTok: t -> String
+): TokCursor t = TokCursor {
+    src: src,
+    tokens: tokens,
+    count: immArrayLen(tokens),
+    idx: cellNew(0),
+    lastEnd: cellNew(0),
+    pushed: cellNew(Nil),
+    ctx: newCursorCtx(source, fileId),
+    describeTok: describeTok,
+}
+
+def collectDiagsVecLoop(xs: List ParseError, out: Vec ParseError): Void = match xs {
+    Nil -> (),
+    Cons(e, rest) -> {
+        vecPush(out, e);
+        collectDiagsVecLoop(rest, out)
     },
 }
 
-/// Run `p` on `src`, requiring full consumption of the input.
-pub def parse(p: Parser a, src: String): Result a ParseError =
+def drainDiags(s: s): Vec ParseError = {
+    let m = cellGet(curCtx(s));
+    let out: Vec ParseError = vecNew();
+    collectDiagsVecLoop(listRev(m.diagsRev), out);
+    out
+}
+
+/// Run `p` on `src` with explicit `source` name, requiring full consumption of input.
+pub def parseNamed(p: ByteParser a, source: String, src: String): Result a ParseError = {
+    let s = newByteCursor(src, source, 0);
+    match p(s) {
+        Ok(v) -> {
+            if (cellGet(s.pos) == s.len) Ok(v)
+            else {
+                let _: Result Void ParseFail = ctxFailAt(s.ctx, cellGet(s.pos), "end of input", "");
+                Err(finishErrorFor(s))
+            }
+        },
+        Err(_) -> Err(finishErrorFor(s)),
+    }
+}
+
+/// Run `p` on `src`, requiring full consumption of input.
+pub def parse(p: ByteParser a, src: String): Result a ParseError =
     parseNamed(p, "<input>", src)
 
 /// Run `p` on a prefix of `src`, returning `(value, nextOffset)` without requiring EOF.
-pub def parsePartial(p: Parser a, src: String): Result (a, Int) ParseError = match p {
-    MkParser(fp) -> {
-        let st = newState(src);
-        match fp(st) {
-            Some(v) -> Ok((v, cellGet(st.pos))),
-            None -> Err(finishError("<input>", st)),
-        }
-    },
+pub def parsePartial(p: ByteParser a, src: String): Result (a, Int) ParseError = {
+    let s = newByteCursor(src, "<input>", 0);
+    match p(s) {
+        Ok(v) -> Ok((v, cellGet(s.pos))),
+        Err(_) -> Err(finishErrorFor(s)),
+    }
+}
+
+/// Run `p` on `src` collecting all recovered errors alongside any partial AST (`Some(v)`).
+pub def parseRecovering(p: ByteParser a, source: String, src: String): (Option a, Vec ParseError) = {
+    let s = newByteCursor(src, source, 0);
+    match p(s) {
+        Ok(v) -> {
+            let errs = drainDiags(s);
+            if (cellGet(s.pos) != s.len) {
+                let _: Result Void ParseFail = ctxFailAt(s.ctx, cellGet(s.pos), "end of input", "");
+                vecPush(errs, finishErrorFor(s))
+            } else ();
+            (Some(v), errs)
+        },
+        Err(_) -> {
+            let errs = drainDiags(s);
+            vecPush(errs, finishErrorFor(s));
+            (None, errs)
+        },
+    }
+}
+
+/// Run `p` over a pre-lexed `TokEntry` array with explicit `fileId`, requiring full consumption.
+pub def parseTokensFile(
+    p: TokParser t a,
+    src: String,
+    tokens: ImmArray (TokEntry t),
+    source: String,
+    fileId: Int,
+    describeTok: t -> String
+): Result a ParseError = {
+    let s = newTokCursor(src, tokens, source, fileId, describeTok);
+    match p(s) {
+        Ok(v) -> {
+            if (curAtEnd(s)) Ok(v)
+            else {
+                let _: Result Void ParseFail = ctxFailAt(s.ctx, curOffset(s), "end of input", "");
+                Err(finishErrorFor(s))
+            }
+        },
+        Err(_) -> Err(finishErrorFor(s)),
+    }
+}
+
+/// Run `p` over a pre-lexed `TokEntry` array, requiring full consumption of tokens.
+pub def parseTokens(
+    p: TokParser t a,
+    src: String,
+    tokens: ImmArray (TokEntry t),
+    source: String,
+    describeTok: t -> String
+): Result a ParseError =
+    parseTokensFile(p, src, tokens, source, 0, describeTok)
+
+/// Run `p` over a pre-lexed `TokEntry` array, returning both partial AST and all collected `ParseError`s.
+pub def parseTokensRecovering(
+    p: TokParser t a,
+    src: String,
+    tokens: ImmArray (TokEntry t),
+    source: String,
+    fileId: Int,
+    describeTok: t -> String
+): (Option a, Vec ParseError) = {
+    let s = newTokCursor(src, tokens, source, fileId, describeTok);
+    match p(s) {
+        Ok(v) -> {
+            let errs = drainDiags(s);
+            if (!curAtEnd(s)) {
+                let _: Result Void ParseFail = ctxFailAt(s.ctx, curOffset(s), "end of input", "");
+                vecPush(errs, finishErrorFor(s))
+            } else ();
+            (Some(v), errs)
+        },
+        Err(_) -> {
+            let errs = drainDiags(s);
+            vecPush(errs, finishErrorFor(s));
+            (None, errs)
+        },
+    }
 }
 
 // ============================================================================
-// Functor, Applicative, Monad (`std.control`) & Core Combinators
+// Geisha-Native Core Combinators (Unified with Direct-Style `?`)
 // ============================================================================
 
-/// Parser that succeeds without consuming input and yields `x`.
-pub def pureP(x: a): Parser a = MkParser((_: ParseState) -> Some(x))
+/// Succeed immediately without consuming input and return `x`.
+pub def ok(x: a): Parser s a = (_: s) -> Ok(x)
 
-/// Parser that always fails at the current position with `expected`.
-pub def failP(expected: String): Parser a = MkParser((st: ParseState) -> stateFail(st, expected))
+/// Fail at the current cursor offset expecting `expected`.
+pub def fail(expected: String): Parser s a =
+    (s: s) -> ctxFailAt(curCtx(s), curOffset(s), expected, "")
 
-/// Transform the output of `p` with `g` (`fmap`).
-pub def mapP(p: Parser a, g: a -> b): Parser b = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> match fp(st) {
-        Some(x) -> Some(g(x)),
-        None -> None,
-    }),
-}
+/// Fail at the current cursor offset expecting `expected` with diagnostic `hint`.
+pub def failHint(expected: String, hint: String): Parser s a =
+    (s: s) -> ctxFailAt(curCtx(s), curOffset(s), expected, hint)
 
-/// Replace the output of `p` with constant `val` when `p` succeeds (zero allocation at parse time).
-pub def valueP(val: b, p: Parser a): Parser b = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> match fp(st) {
-        Some(_) -> Some(val),
-        None -> None,
-    }),
-}
+/// Transform the output of `p` with `f`.
+pub def map(p: Parser s a, f: a -> b): Parser s b =
+    (s: s) -> match p(s) {
+        Ok(v) -> Ok(f(v)),
+        Err(e) -> Err(e),
+    }
 
-/// Applicative application (`<*>`).
-pub def apP(pf: Parser (a -> b), pa: Parser a): Parser b = match (pf, pa) {
-    (MkParser(ff), MkParser(fa)) -> MkParser((st: ParseState) -> match ff(st) {
-        Some(f) -> match fa(st) {
-            Some(a) -> Some(f(a)),
-            None -> None,
-        },
-        None -> None,
-    }),
-}
+/// Replace the output of `p` with constant `val` when `p` succeeds.
+pub def value(val: b, p: Parser s a): Parser s b =
+    (s: s) -> match p(s) {
+        Ok(_) -> Ok(val),
+        Err(e) -> Err(e),
+    }
 
-/// Monadic bind (`>>=`).
-pub def bindP(pa: Parser a, k: a -> Parser b): Parser b = match pa {
-    MkParser(fa) -> MkParser((st: ParseState) -> match fa(st) {
-        Some(a) -> match k(a) {
-            MkParser(fb) -> fb(st),
-        },
-        None -> None,
-    }),
-}
+/// Parse `p1` followed by `p2` into a tuple `(a, b)`.
+pub def pair(p1: Parser s a, p2: Parser s b): Parser s (a, b) =
+    (s: s) -> {
+        let a = p1(s)?;
+        let b = p2(s)?;
+        Ok((a, b))
+    }
 
-/// Sequence `p1` then `p2`, discarding `p1`'s result (`*>`).
-pub def seqRight(p1: Parser a, p2: Parser b): Parser b = match (p1, p2) {
-    (MkParser(f1), MkParser(f2)) -> MkParser((st: ParseState) -> match f1(st) {
-        Some(_) -> f2(st),
-        None -> None,
-    }),
-}
+/// Parse `first`, discard its output, and return `second`'s output.
+pub def preceded(first: Parser s a, second: Parser s b): Parser s b =
+    (s: s) -> {
+        let _ = first(s)?;
+        second(s)
+    }
 
-/// Sequence `p1` then `p2`, keeping `p1`'s result (`<*`; zero re-boxing).
-pub def seqLeft(p1: Parser a, p2: Parser b): Parser a = match (p1, p2) {
-    (MkParser(f1), MkParser(f2)) -> MkParser((st: ParseState) -> {
-        let res = f1(st);
-        match res {
-            Some(_) -> match f2(st) {
-                Some(_) -> res,
-                None -> None,
+/// Parse `first`, then `second` (discarded), and return `first`'s output.
+pub def terminated(first: Parser s a, second: Parser s b): Parser s a =
+    (s: s) -> {
+        let out = first(s)?;
+        let _ = second(s)?;
+        Ok(out)
+    }
+
+/// Parse `openP`, then `p`, then `closeP`, returning `p`'s value.
+pub def between(openP: Parser s o, closeP: Parser s c, p: Parser s a): Parser s a =
+    (s: s) -> {
+        let _ = openP(s)?;
+        let res = p(s)?;
+        let _ = closeP(s)?;
+        Ok(res)
+    }
+
+/// Parse `openP`, then `p`, then `closeP`, attaching `closeHint` if `closeP` is missing.
+pub def delimited(openP: Parser s o, closeP: Parser s c, p: Parser s a, closeHint: String): Parser s a =
+    (s: s) -> {
+        let _ = openP(s)?;
+        let res = p(s)?;
+        let entryOff = curOffset(s);
+        match closeP(s) {
+            Ok(_) -> Ok(res),
+            Err(e) -> {
+                ctxOverrideHintAt(curCtx(s), entryOff, closeHint);
+                Err(e)
             },
-            None -> None,
         }
-    }),
-}
-
-/// Sequence `p1` and `p2` into a tuple `(a, b)`.
-pub def pair(p1: Parser a, p2: Parser b): Parser (a, b) = match (p1, p2) {
-    (MkParser(f1), MkParser(f2)) -> MkParser((st: ParseState) -> match f1(st) {
-        Some(a) -> match f2(st) {
-            Some(b) -> Some((a, b)),
-            None -> None,
-        },
-        None -> None,
-    }),
-}
-
-/// Combine 2 parsers with a 2-argument function (avoids curried closure allocation of `<$>`/`<*>`).
-pub def map2(p1: Parser a, p2: Parser b, g: (a, b) -> c): Parser c = match (p1, p2) {
-    (MkParser(f1), MkParser(f2)) -> MkParser((st: ParseState) -> match f1(st) {
-        Some(a) -> match f2(st) {
-            Some(b) -> Some(g(a, b)),
-            None -> None,
-        },
-        None -> None,
-    }),
-}
-
-/// Combine 3 parsers with a 3-argument function.
-pub def map3(p1: Parser a, p2: Parser b, p3: Parser c, g: (a, b, c) -> d): Parser d =
-    match (p1, p2, p3) {
-        (MkParser(f1), MkParser(f2), MkParser(f3)) -> MkParser((st: ParseState) -> match f1(st) {
-            Some(a) -> match f2(st) {
-                Some(b) -> match f3(st) {
-                    Some(c) -> Some(g(a, b, c)),
-                    None -> None,
-                },
-                None -> None,
-            },
-            None -> None,
-        }),
     }
 
-/// Combine 4 parsers with a 4-argument function.
-pub def map4(p1: Parser a, p2: Parser b, p3: Parser c, p4: Parser d, g: (a, b, c, d) -> e): Parser e =
-    match (p1, p2, p3, p4) {
-        (MkParser(f1), MkParser(f2), MkParser(f3), MkParser(f4)) -> MkParser((st: ParseState) -> match f1(st) {
-            Some(a) -> match f2(st) {
-                Some(b) -> match f3(st) {
-                    Some(c) -> match f4(st) {
-                        Some(d) -> Some(g(a, b, c, d)),
-                        None -> None,
-                    },
-                    None -> None,
-                },
-                None -> None,
-            },
-            None -> None,
-        }),
+/// Mark the current branch as committed (`cut`) inside a direct-style `?` parser function.
+pub def commit(s: s): Void =
+    ctxSetCommitted(curCtx(s), true)
+
+/// Commit the current branch around `p`: outer `<|>` / `choice` / `opt` / `many*` will NOT backtrack.
+pub def cut(p: Parser s a): Parser s a =
+    (s: s) -> {
+        ctxSetCommitted(curCtx(s), true);
+        p(s)
     }
 
-/// Parse `openP`, then `p`, then `closeP`, returning `p`'s value (zero re-boxing).
-pub def between(openP: Parser o, closeP: Parser c, p: Parser a): Parser a =
-    match (openP, closeP, p) {
-        (MkParser(fo), MkParser(fc), MkParser(fp)) -> MkParser((st: ParseState) -> match fo(st) {
-            Some(_) -> {
-                let res = fp(st);
-                match res {
-                    Some(_) -> match fc(st) {
-                        Some(_) -> res,
-                        None -> None,
-                    },
-                    None -> None,
-                }
+/// Ordered choice: try `p1`; on uncommitted failure, rewind cursor and try `p2`.
+pub def orElse(p1: Parser s a, p2: Parser s a): Parser s a =
+    (s: s) -> {
+        let snap = curSave(s);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        match p1(s) {
+            Ok(v) -> {
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(v)
             },
-            None -> None,
-        }),
-    }
-
-/// Ordered choice: try `p1`; if it fails without `cut`, backtrack and try `p2`.
-pub def alt(p1: Parser a, p2: Parser a): Parser a = match (p1, p2) {
-    (MkParser(f1), MkParser(f2)) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        let savedCommitted = isCommitted(st);
-        if (savedCommitted) clearCommitted(st) else ();
-        let res = f1(st);
-        match res {
-            Some(_) -> {
-                if (savedCommitted) setCommitted(st, true) else ();
-                res
-            },
-            None -> {
-                if (isCommitted(st)) {
-                    None
-                } else {
-                    cellSet(st.pos, savedPos);
-                    if (savedCommitted) setCommitted(st, true) else ();
-                    f2(st)
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
+                else {
+                    curRestore(s, snap);
+                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    p2(s)
                 }
             },
         }
-    }),
-}
+    }
+
+/// Ordered choice operator (`orElse`).
+pub def (<|>)(p1: Parser s a, p2: Parser s a): Parser s a =
+    orElse(p1, p2)
 
 def choiceLoop(
-    st: ParseState,
-    fns: Vec (ParseState -> Option a),
+    s: s,
+    fns: ImmArray (Parser s a),
     n: Int,
-    fallback: ParseState -> Option a,
-    savedPos: Int,
+    snap: snap,
+    ctxCell: Cell CursorCtx,
     savedCommitted: Bool,
     idx: Int
-): Option a =
+): Result a ParseFail =
     if (idx >= n) {
-        cellSet(st.pos, savedPos);
-        setCommitted(st, savedCommitted);
-        None
+        curRestore(s, snap);
+        ctxSetCommitted(ctxCell, savedCommitted);
+        Err(ParseFail(curOffset(s)))
     } else {
-        let fp = vecGetOr(fns, idx, fallback);
-        cellSet(st.pos, savedPos);
-        clearCommitted(st);
-        let res = fp(st);
-        match res {
-            Some(_) -> {
-                if (savedCommitted) setCommitted(st, true) else ();
-                res
+        let p = immArrayGet(fns, idx);
+        curRestore(s, snap);
+        ctxSetCommitted(ctxCell, false);
+        match p(s) {
+            Ok(v) -> {
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(v)
             },
-            None -> {
-                if (isCommitted(st)) None
-                else choiceLoop(st, fns, n, fallback, savedPos, savedCommitted, idx + 1)
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
+                else choiceLoop(s, fns, n, snap, ctxCell, savedCommitted, idx + 1)
             },
         }
     }
 
-def collectChoiceFns(ps: List (Parser a), out: Vec (ParseState -> Option a)): Void = match ps {
+def fillChoiceArr(ps: List (Parser s a), arr: MutArray (Parser s a), idx: Int): Void = match ps {
     Nil -> (),
     Cons(p, rest) -> {
-        match p {
-            MkParser(fp) -> vecPush(out, fp),
-        };
-        collectChoiceFns(rest, out)
+        arraySet(arr, idx, p);
+        fillChoiceArr(rest, arr, idx + 1)
     },
 }
 
-/// Ordered choice over a list of parsers (flattened into a contiguous `Vec` once at build time).
-pub def choice(ps: List (Parser a)): Parser a = {
-    let fns: Vec (ParseState -> Option a) = vecNew();
-    collectChoiceFns(ps, fns);
-    let n = vecLen(fns);
-    if (n == 0) {
-        failP("one of alternatives")
-    } else {
-        let fallback = vecGetOr(fns, 0, (st: ParseState) -> stateFail(st, "alternative"));
-        MkParser((st: ParseState) -> {
-            let savedPos = cellGet(st.pos);
-            let savedCommitted = isCommitted(st);
-            choiceLoop(st, fns, n, fallback, savedPos, savedCommitted, 0)
-        })
+/// Ordered choice over a list of parsers (flattened into a contiguous `ImmArray` once at build time).
+pub def choice(ps: List (Parser s a)): Parser s a = match ps {
+    Nil -> fail("one of alternatives"),
+    Cons(first, _) -> {
+        let n = listLen(ps);
+        let arr = arrayNew(n, first);
+        fillChoiceArr(ps, arr, 0);
+        let fns = arrayFreeze(arr);
+        (s: s) -> {
+            let snap = curSave(s);
+            let ctxCell = curCtx(s);
+            let savedCommitted = ctxIsCommitted(ctxCell);
+            choiceLoop(s, fns, n, snap, ctxCell, savedCommitted, 0)
+        }
+    },
+}
+
+/// Allow full backtracking across `p` even if `p` internally called `commit` / `cut`.
+pub def backtrack(p: Parser s a): Parser s a =
+    (s: s) -> {
+        let snap = curSave(s);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        match p(s) {
+            Ok(v) -> {
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(v)
+            },
+            Err(e) -> {
+                curRestore(s, snap);
+                ctxSetCommitted(ctxCell, savedCommitted);
+                Err(e)
+            },
+        }
     }
-}
 
-// ============================================================================
-// Standard Control Instances & Combinator Operators
-// ============================================================================
-
-pub instance Functor Parser {
-    def fmap(g, pa) = mapP(pa, g)
-}
-
-pub instance Applicative Parser {
-    def pure(x) = pureP(x)
-    def ap(pf, pa) = apP(pf, pa)
-}
-
-pub instance Monad Parser {
-    def (>>=)(pa, k) = bindP(pa, k)
-}
-
-/// Ordered choice operator (`alt`).
-pub def (<|>)(p1: Parser a, p2: Parser a): Parser a = alt(p1, p2)
-
-/// Sequence and keep left (`seqLeft`).
-pub def (<*)(p1: Parser a, p2: Parser b): Parser a = seqLeft(p1, p2)
-
-/// Sequence and keep right (`seqRight`). Note: prec 12 in Geisha.
-pub def (*>)(p1: Parser a, p2: Parser b): Parser b = seqRight(p1, p2)
-
-/// Replace parsed result with a constant value (`valueP`).
-pub def (<$)(val: b, p: Parser a): Parser b = valueP(val, p)
-
-/// Attach a human-readable expected label when `p` fails without consuming input.
-pub def label(p: Parser a, expected: String): Parser a = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        let res = fp(st);
-        match res {
-            Some(_) -> res,
-            None -> {
-                let m = cellGet(st.meta);
-                if (m.errPos == savedPos) {
-                    let updateFurthest = savedPos >= m.furthestPos;
-                    cellSet(st.meta, StateMeta {
-                        committed: m.committed,
-                        errPos: m.errPos,
-                        furthestPos: if (updateFurthest) savedPos else m.furthestPos,
-                        errExpected: expected,
-                        furthestExpected: if (updateFurthest) expected else m.furthestExpected,
-                    })
-                } else ();
-                None
+/// Parse `p` optionally: returns `Ok(Some(v))` on match, `Ok(None)` on uncommitted failure,
+/// and propagates `Err` if `p` failed after `commit` / `cut`.
+pub def opt(p: Parser s a): Parser s (Option a) =
+    (s: s) -> {
+        let snap = curSave(s);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        match p(s) {
+            Ok(v) -> {
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(Some(v))
             },
-        }
-    }),
-}
-
-/// Infix expected-label operator (`label`).
-pub def (<?>)(p: Parser a, expected: String): Parser a = label(p, expected)
-
-// ============================================================================
-// Backtracking Control, Lookahead, Filtering, Spans & Recursion
-// ============================================================================
-
-/// Commit the current branch: if `p` fails, outer `<|>` / `choice` / `many` / `optional`
-/// will NOT backtrack and will surface the exact failure.
-pub def cut(p: Parser a): Parser a = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        setCommitted(st, true);
-        fp(st)
-    }),
-}
-
-/// Allow backtracking even if `p` internally called `cut`.
-pub def tryP(p: Parser a): Parser a = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        let savedCommitted = isCommitted(st);
-        if (savedCommitted) clearCommitted(st) else ();
-        let res = fp(st);
-        match res {
-            Some(_) -> {
-                if (savedCommitted) setCommitted(st, true) else ();
-                res
-            },
-            None -> {
-                cellSet(st.pos, savedPos);
-                setCommitted(st, savedCommitted);
-                None
-            },
-        }
-    }),
-}
-
-/// Parse `p` optionally: returns `Some(v)` on match, `None` on uncommitted failure.
-/// Propagates failure if `p` fails after `cut`.
-pub def optional(p: Parser a): Parser (Option a) = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        let savedCommitted = isCommitted(st);
-        if (savedCommitted) clearCommitted(st) else ();
-        match fp(st) {
-            Some(v) -> {
-                if (savedCommitted) setCommitted(st, true) else ();
-                Some(Some(v))
-            },
-            None -> {
-                if (isCommitted(st)) {
-                    None
-                } else {
-                    cellSet(st.pos, savedPos);
-                    if (savedCommitted) setCommitted(st, true) else ();
-                    Some(None)
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
+                else {
+                    curRestore(s, snap);
+                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    Ok(None)
                 }
             },
         }
-    }),
-}
+    }
 
 /// Parse `p` optionally, returning `fallback` on uncommitted failure.
-pub def optOr(p: Parser a, fallback: a): Parser a = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        let savedCommitted = isCommitted(st);
-        if (savedCommitted) clearCommitted(st) else ();
-        let res = fp(st);
-        match res {
-            Some(_) -> {
-                if (savedCommitted) setCommitted(st, true) else ();
-                res
+pub def optOr(p: Parser s a, fallback: a): Parser s a =
+    (s: s) -> {
+        let snap = curSave(s);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        match p(s) {
+            Ok(v) -> {
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(v)
             },
-            None -> {
-                if (isCommitted(st)) {
-                    None
-                } else {
-                    cellSet(st.pos, savedPos);
-                    if (savedCommitted) setCommitted(st, true) else ();
-                    Some(fallback)
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
+                else {
+                    curRestore(s, snap);
+                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    Ok(fallback)
                 }
             },
         }
-    }),
-}
+    }
 
 /// Positive lookahead: run `p` without advancing the cursor.
-pub def peek(p: Parser a): Parser a = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        let savedCommitted = isCommitted(st);
-        let res = fp(st);
-        cellSet(st.pos, savedPos);
-        setCommitted(st, savedCommitted);
+pub def peek(p: Parser s a): Parser s a =
+    (s: s) -> {
+        let snap = curSave(s);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        let res = p(s);
+        curRestore(s, snap);
+        ctxSetCommitted(ctxCell, savedCommitted);
         res
-    }),
-}
+    }
 
-/// Negative lookahead: succeed with `()` iff `p` fails, without advancing the cursor.
-pub def notFollowedBy(p: Parser a, expected: String): Parser Void = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        let savedMeta = cellGet(st.meta);
-        let res = fp(st);
-        cellSet(st.pos, savedPos);
-        cellSet(st.meta, savedMeta);
+/// Negative lookahead: succeed with `()` iff `p` fails, without advancing the cursor or polluting diagnostics.
+pub def notFollowedBy(p: Parser s a, expected: String): Parser s Void =
+    (s: s) -> {
+        let snap = curSave(s);
+        let ctxCell = curCtx(s);
+        let savedCtx = cellGet(ctxCell);
+        let res = p(s);
+        curRestore(s, snap);
+        cellSet(ctxCell, savedCtx);
         match res {
-            Some(_) -> stateFail(st, expected),
-            None -> Some(()),
+            Ok(_) -> ctxFailAt(ctxCell, curOffset(s), expected, ""),
+            Err(_) -> Ok(()),
         }
-    }),
+    }
+
+/// Query whether the upcoming token/byte was preceded by a `\n` newline.
+pub def hadNewline(s: s): Bool =
+    curHadNewline(s)
+
+/// Require that no `\n` occurred before `p` (disambiguates `f(x)\n(y)` postfix calls).
+pub def sameLine(p: Parser s a, expected: String): Parser s a =
+    (s: s) ->
+        if (curHadNewline(s)) ctxFailAt(curCtx(s), curOffset(s), expected, "")
+        else p(s)
+
+/// Require that a `\n` occurred before `p` (or cursor is at EOF), for newline-delimited items.
+pub def requireNewline(p: Parser s a, expected: String): Parser s a =
+    (s: s) ->
+        if (curHadNewline(s) || curAtEnd(s)) p(s)
+        else ctxFailAt(curCtx(s), curOffset(s), expected, "")
+
+/// Record the byte offset where the next token/byte starts (pair with `spanFrom(s, start)`).
+pub def mark(s: s): Int =
+    curOffset(s)
+
+/// Build the tight `Span` from a previously marked `startOffset` up to the end of the last consumed item.
+pub def spanFrom(s: s, startOffset: Int): Span = {
+    let m = cellGet(curCtx(s));
+    let lastEnd = curLastEnd(s);
+    let endOff = if (lastEnd < startOffset) startOffset else lastEnd;
+    Span { fileId: m.fileId, start: startOffset, end: endOff }
 }
 
-/// Validate the result of `p` with `pred`; fails at the start of `p` if `pred` returns `false`.
-pub def verify(p: Parser a, pred: a -> Bool, expected: String): Parser a = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        let res = fp(st);
-        match res {
-            Some(v) -> if (pred(v)) res else {
-                cellSet(st.pos, savedPos);
-                stateFail(st, expected)
-            },
-            None -> None,
-        }
-    }),
-}
-
-/// Transform and filter the result of `p` using a function returning `Option b`.
-pub def mapOpt(p: Parser a, g: a -> Option b, expected: String): Parser b = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        match fp(st) {
-            Some(v) -> {
-                let res = g(v);
-                match res {
-                    Some(_) -> res,
-                    None -> {
-                        cellSet(st.pos, savedPos);
-                        stateFail(st, expected)
-                    },
-                }
-            },
-            None -> None,
-        }
-    }),
-}
-
-/// Run `p` and return the exact zero-copy input slice it consumed (discarding `p`'s value).
-pub def recognize(p: Parser a): Parser String = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let start = cellGet(st.pos);
-        match fp(st) {
-            Some(_) -> Some(ptrSliceFromStr(st.src, start, cellGet(st.pos) - start)),
-            None -> None,
-        }
-    }),
-}
-
-/// Run `p` and return its half-open byte `Span` alongside its parsed value.
-pub def spanOf(p: Parser a): Parser (Span, a) = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let start = cellGet(st.pos);
-        match fp(st) {
-            Some(v) -> Some((Span { start: start, end: cellGet(st.pos) }, v)),
-            None -> None,
-        }
-    }),
-}
+/// Run `p` and return `(span, value)` with tight token/byte boundaries.
+pub def spanOf(p: Parser s a): Parser s (Span, a) =
+    (s: s) -> {
+        let start = curOffset(s);
+        let v = p(s)?;
+        Ok((spanFrom(s, start), v))
+    }
 
 /// Run `p` and wrap its result in `Spanned { span, value }`.
-pub def spanned(p: Parser a): Parser (Spanned a) = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let start = cellGet(st.pos);
-        match fp(st) {
-            Some(v) -> Some(Spanned {
-                span: Span { start: start, end: cellGet(st.pos) },
-                value: v,
-            }),
-            None -> None,
-        }
-    }),
-}
+pub def spanned(p: Parser s a): Parser s (Spanned a) =
+    (s: s) -> {
+        let start = curOffset(s);
+        let v = p(s)?;
+        Ok(Spanned { span: spanFrom(s, start), value: v })
+    }
 
-/// Memoized lazy parser for recursive grammars. `thunk` is evaluated at most once.
-pub def lazy(thunk: () -> Parser a): Parser a = {
-    let cached: Cell (Option (ParseState -> Option a)) = cellNew(None);
-    MkParser((st: ParseState) -> match cellGet(cached) {
-        Some(fp) -> fp(st),
-        None -> match thunk() {
-            MkParser(fp) -> {
-                cellSet(cached, Some(fp));
-                fp(st)
+/// Run `p` and combine its `Span` and value via `f(span, value)`.
+pub def mapWithSpan(p: Parser s a, f: (Span, a) -> b): Parser s b =
+    (s: s) -> {
+        let start = curOffset(s);
+        let v = p(s)?;
+        Ok(f(spanFrom(s, start), v))
+    }
+
+/// Override `expected` when `p` fails right at its entry offset.
+pub def label(p: Parser s a, expected: String): Parser s a =
+    (s: s) -> {
+        let entryOff = curOffset(s);
+        match p(s) {
+            Ok(v) -> Ok(v),
+            Err(e) -> {
+                ctxOverrideExpectedAt(curCtx(s), entryOff, expected);
+                Err(e)
             },
-        },
-    })
-}
+        }
+    }
 
-/// Direct fixed-point combinator for recursive grammars (zero `Option` unwrap on recursion).
-pub def fix(build: Parser a -> Parser a): Parser a = {
-    let slot: Cell (ParseState -> Option a) = cellNew((st: ParseState) -> stateFail(st, "uninitialized recursive parser"));
-    let selfP: Parser a = MkParser((st: ParseState) -> {
-        let f = cellGet(slot);
-        f(st)
-    });
-    match build(selfP) {
-        MkParser(fp) -> {
-            cellSet(slot, fp);
-            MkParser(fp)
+/// Attach a diagnostic `hint` when `p` fails right at its entry offset.
+pub def withHint(p: Parser s a, hint: String): Parser s a =
+    (s: s) -> {
+        let entryOff = curOffset(s);
+        match p(s) {
+            Ok(v) -> Ok(v),
+            Err(e) -> {
+                ctxOverrideHintAt(curCtx(s), entryOff, hint);
+                Err(e)
+            },
+        }
+    }
+
+/// Direct-style helper: run `p(s)` and attach `expected` + `hint` if `p` fails immediately at entry.
+pub def expect(s: s, p: Parser s a, expected: String, hint: String): Result a ParseFail = {
+    let entryOff = curOffset(s);
+    match p(s) {
+        Ok(v) -> Ok(v),
+        Err(e) -> {
+            ctxOverrideBothAt(curCtx(s), entryOff, expected, hint);
+            Err(e)
         },
     }
 }
 
-// ============================================================================
-// Tail-Recursive Repetition, Separation & Streaming Folds (Zero `Cell` Alloc)
-// ============================================================================
+/// Validate `p`'s output with `pred`, rewinding and failing at `p`'s start if `pred` is `false`.
+pub def verify(p: Parser s a, pred: a -> Bool, expected: String): Parser s a =
+    (s: s) -> {
+        let snap = curSave(s);
+        let entryOff = curOffset(s);
+        let v = p(s)?;
+        if (pred(v)) Ok(v)
+        else {
+            curRestore(s, snap);
+            ctxFailAt(curCtx(s), entryOff, expected, "")
+        }
+    }
 
-def manyVecLoop(st: ParseState, fp: ParseState -> Option a, out: Vec a, savedCommitted: Bool): Option (Vec a) = {
-    let before = cellGet(st.pos);
-    clearCommitted(st);
-    match fp(st) {
-        Some(v) -> {
-            vecPush(out, v);
-            if (cellGet(st.pos) == before) {
-                setCommitted(st, savedCommitted);
-                Some(out)
-            } else {
-                manyVecLoop(st, fp, out, savedCommitted)
-            }
-        },
+/// Transform and filter `p`'s output via `f: a -> Option b`, rewinding on `None`.
+pub def filterMap(p: Parser s a, f: a -> Option b, expected: String): Parser s b =
+    (s: s) -> {
+        let snap = curSave(s);
+        let entryOff = curOffset(s);
+        let v = p(s)?;
+        match f(v) {
+            Some(out) -> Ok(out),
+            None -> {
+                curRestore(s, snap);
+                ctxFailAt(curCtx(s), entryOff, expected, "")
+            },
+        }
+    }
+
+/// Memoized lazy parser for inline recursive expressions (`thunk` evaluated at most once).
+pub def lazy(thunk: () -> Parser s a): Parser s a = {
+    let cached: Cell (Option (Parser s a)) = cellNew(None);
+    (s: s) -> match cellGet(cached) {
+        Some(fp) -> fp(s),
         None -> {
-            if (isCommitted(st)) None
+            let fp = thunk();
+            cellSet(cached, Some(fp));
+            fp(s)
+        },
+    }
+}
+
+/// Fixed-point combinator for inline recursive expressions (multi-rule grammars can just use `def`).
+pub def fix(build: Parser s a -> Parser s a): Parser s a = {
+    let slot: Cell (Parser s a) = cellNew((_: s) -> Err(ParseFail(0)));
+    let selfP: Parser s a = (s: s) -> {
+        let fp = cellGet(slot);
+        fp(s)
+    };
+    let built = build(selfP);
+    cellSet(slot, built);
+    built
+}
+
+// ============================================================================
+// Tail-Recursive Repetition, Separation & Streaming Folds (Generic over `Cursor`)
+// ============================================================================
+
+def manyVecLoop(
+    s: s,
+    p: Parser s a,
+    out: Vec a,
+    ctxCell: Cell CursorCtx,
+    savedCommitted: Bool
+): Result (Vec a) ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match p(s) {
+        Ok(v) -> {
+            vecPush(out, v);
+            if (!curMoved(s, snap)) {
+                ctxSetCommitted(ctxCell, savedCommitted);
+                Ok(out)
+            } else {
+                manyVecLoop(s, p, out, ctxCell, savedCommitted)
+            }
+        },
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(e)
             else {
-                cellSet(st.pos, before);
-                if (savedCommitted) setCommitted(st, true) else ();
-                Some(out)
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(out)
             }
         },
     }
 }
 
-/// Parse zero or more occurrences of `p` into a growable `Vec a` (self-TCO, zero list-rev).
-pub def manyVec(p: Parser a): Parser (Vec a) = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
+/// Parse zero or more occurrences of `p` into a `Vec a` (self-TCO, zero list-rev).
+pub def manyVec(p: Parser s a): Parser s (Vec a) =
+    (s: s) -> {
         let out: Vec a = vecNew();
-        let savedCommitted = isCommitted(st);
-        manyVecLoop(st, fp, out, savedCommitted)
-    }),
-}
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        manyVecLoop(s, p, out, ctxCell, savedCommitted)
+    }
 
 /// Parse one or more occurrences of `p` into a `Vec a`.
-pub def many1Vec(p: Parser a): Parser (Vec a) = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> match fp(st) {
-        None -> None,
-        Some(first) -> {
-            let out: Vec a = vecNew();
-            vecPush(out, first);
-            let savedCommitted = isCommitted(st);
-            manyVecLoop(st, fp, out, savedCommitted)
-        },
-    }),
-}
+pub def many1Vec(p: Parser s a): Parser s (Vec a) =
+    (s: s) -> {
+        let first = p(s)?;
+        let out: Vec a = vecNew();
+        vecPush(out, first);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        manyVecLoop(s, p, out, ctxCell, savedCommitted)
+    }
 
-def manyListLoop(st: ParseState, fp: ParseState -> Option a, acc: List a, savedCommitted: Bool): Option (List a) = {
-    let before = cellGet(st.pos);
-    clearCommitted(st);
-    match fp(st) {
-        Some(v) -> {
-            let nextAcc = Cons(v, acc);
-            if (cellGet(st.pos) == before) {
-                setCommitted(st, savedCommitted);
-                Some(listRev(nextAcc))
+def manyUntilVecLoop(
+    s: s,
+    p: Parser s a,
+    endP: Parser s endT,
+    out: Vec a,
+    ctxCell: Cell CursorCtx,
+    savedCommitted: Bool
+): Result (Vec a) ParseFail = {
+    let snap = curSave(s);
+    let savedCtx = cellGet(ctxCell);
+    ctxSetCommitted(ctxCell, false);
+    match endP(s) {
+        Ok(_) -> {
+            if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+            Ok(out)
+        },
+        Err(endErr) -> {
+            if (ctxIsCommitted(ctxCell)) Err(endErr)
+            else if (curAtEnd(s)) {
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Err(endErr)
             } else {
-                manyListLoop(st, fp, nextAcc, savedCommitted)
+                curRestore(s, snap);
+                cellSet(ctxCell, savedCtx);
+                let itemSnap = curSave(s);
+                let v = p(s)?;
+                vecPush(out, v);
+                if (!curMoved(s, itemSnap)) {
+                    ctxSetCommitted(ctxCell, savedCommitted);
+                    Ok(out)
+                } else {
+                    manyUntilVecLoop(s, p, endP, out, ctxCell, savedCommitted)
+                }
             }
         },
-        None -> {
-            if (isCommitted(st)) None
+    }
+}
+
+/// Repeatedly parse `p` into a `Vec a` until `endP` succeeds (ideal for `{ ... }` blocks with `recover`).
+pub def manyUntilVec(p: Parser s a, endP: Parser s endT): Parser s (Vec a) =
+    (s: s) -> {
+        let out: Vec a = vecNew();
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        manyUntilVecLoop(s, p, endP, out, ctxCell, savedCommitted)
+    }
+
+def manyListLoop(
+    s: s,
+    p: Parser s a,
+    acc: List a,
+    ctxCell: Cell CursorCtx,
+    savedCommitted: Bool
+): Result (List a) ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match p(s) {
+        Ok(v) -> {
+            let nextAcc = Cons(v, acc);
+            if (!curMoved(s, snap)) {
+                ctxSetCommitted(ctxCell, savedCommitted);
+                Ok(listRev(nextAcc))
+            } else {
+                manyListLoop(s, p, nextAcc, ctxCell, savedCommitted)
+            }
+        },
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(e)
             else {
-                cellSet(st.pos, before);
-                if (savedCommitted) setCommitted(st, true) else ();
-                Some(listRev(acc))
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(listRev(acc))
             }
         },
     }
 }
 
 /// Parse zero or more occurrences of `p` into a `List a` (self-TCO).
-pub def many(p: Parser a): Parser (List a) = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedCommitted = isCommitted(st);
-        manyListLoop(st, fp, Nil, savedCommitted)
-    }),
-}
+pub def many(p: Parser s a): Parser s (List a) =
+    (s: s) -> {
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        manyListLoop(s, p, Nil, ctxCell, savedCommitted)
+    }
 
 /// Parse one or more occurrences of `p` into a `List a` (self-TCO).
-pub def many1(p: Parser a): Parser (List a) = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> match fp(st) {
-        None -> None,
-        Some(first) -> {
-            let savedCommitted = isCommitted(st);
-            manyListLoop(st, fp, Cons(first, Nil), savedCommitted)
-        },
-    }),
-}
+pub def many1(p: Parser s a): Parser s (List a) =
+    (s: s) -> {
+        let first = p(s)?;
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        manyListLoop(s, p, Cons(first, Nil), ctxCell, savedCommitted)
+    }
 
-def skipManyLoop(st: ParseState, fp: ParseState -> Option a, savedCommitted: Bool): Option Void = {
-    let before = cellGet(st.pos);
-    clearCommitted(st);
-    match fp(st) {
-        Some(_) -> {
-            if (cellGet(st.pos) == before) {
-                setCommitted(st, savedCommitted);
-                Some(())
+def skipManyLoop(
+    s: s,
+    p: Parser s a,
+    ctxCell: Cell CursorCtx,
+    savedCommitted: Bool
+): Result Void ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match p(s) {
+        Ok(_) -> {
+            if (!curMoved(s, snap)) {
+                ctxSetCommitted(ctxCell, savedCommitted);
+                Ok(())
             } else {
-                skipManyLoop(st, fp, savedCommitted)
+                skipManyLoop(s, p, ctxCell, savedCommitted)
             }
         },
-        None -> {
-            if (isCommitted(st)) None
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(e)
             else {
-                cellSet(st.pos, before);
-                if (savedCommitted) setCommitted(st, true) else ();
-                Some(())
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(())
             }
         },
     }
 }
 
 /// Parse and discard zero or more occurrences of `p` (zero allocation).
-pub def skipMany(p: Parser a): Parser Void = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedCommitted = isCommitted(st);
-        skipManyLoop(st, fp, savedCommitted)
-    }),
-}
+pub def skipMany(p: Parser s a): Parser s Void =
+    (s: s) -> {
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        skipManyLoop(s, p, ctxCell, savedCommitted)
+    }
 
 /// Parse and discard one or more occurrences of `p` (zero allocation).
-pub def skipMany1(p: Parser a): Parser Void = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> match fp(st) {
-        None -> None,
-        Some(_) -> {
-            let savedCommitted = isCommitted(st);
-            skipManyLoop(st, fp, savedCommitted)
-        },
-    }),
-}
+pub def skipMany1(p: Parser s a): Parser s Void =
+    (s: s) -> {
+        let _ = p(s)?;
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        skipManyLoop(s, p, ctxCell, savedCommitted)
+    }
 
-def foldManyLoop(st: ParseState, fp: ParseState -> Option a, step: (b, a) -> b, acc: b, savedCommitted: Bool): Option b = {
-    let before = cellGet(st.pos);
-    clearCommitted(st);
-    match fp(st) {
-        Some(v) -> {
+def foldManyLoop(
+    s: s,
+    p: Parser s a,
+    step: (b, a) -> b,
+    acc: b,
+    ctxCell: Cell CursorCtx,
+    savedCommitted: Bool
+): Result b ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match p(s) {
+        Ok(v) -> {
             let nextAcc = step(acc, v);
-            if (cellGet(st.pos) == before) {
-                setCommitted(st, savedCommitted);
-                Some(nextAcc)
+            if (!curMoved(s, snap)) {
+                ctxSetCommitted(ctxCell, savedCommitted);
+                Ok(nextAcc)
             } else {
-                foldManyLoop(st, fp, step, nextAcc, savedCommitted)
+                foldManyLoop(s, p, step, nextAcc, ctxCell, savedCommitted)
             }
         },
-        None -> {
-            if (isCommitted(st)) None
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(e)
             else {
-                cellSet(st.pos, before);
-                if (savedCommitted) setCommitted(st, true) else ();
-                Some(acc)
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(acc)
             }
         },
     }
 }
 
 /// Streaming left-fold over zero or more `p` (zero intermediate `List`/`Vec` allocation).
-/// `init` is a thunk so mutable accumulators are fresh on every parse run.
-pub def foldMany(p: Parser a, init: () -> b, step: (b, a) -> b): Parser b = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let savedCommitted = isCommitted(st);
-        foldManyLoop(st, fp, step, init(), savedCommitted)
-    }),
-}
+pub def foldMany(p: Parser s a, init: () -> b, step: (b, a) -> b): Parser s b =
+    (s: s) -> {
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        foldManyLoop(s, p, step, init(), ctxCell, savedCommitted)
+    }
 
 def sepByVecLoop(
-    st: ParseState,
-    fp: ParseState -> Option a,
-    fs: ParseState -> Option s,
+    s: s,
+    p: Parser s a,
+    sep: Parser s sepT,
     out: Vec a,
+    ctxCell: Cell CursorCtx,
     savedCommitted: Bool
-): Option (Vec a) = {
-    let before = cellGet(st.pos);
-    clearCommitted(st);
-    match fs(st) {
-        None -> {
-            if (isCommitted(st)) None
+): Result (Vec a) ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match sep(s) {
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(e)
             else {
-                cellSet(st.pos, before);
-                if (savedCommitted) setCommitted(st, true) else ();
-                Some(out)
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(out)
             }
         },
-        Some(_) -> match fp(st) {
-            Some(v) -> {
+        Ok(_) -> match p(s) {
+            Ok(v) -> {
                 vecPush(out, v);
-                sepByVecLoop(st, fp, fs, out, savedCommitted)
+                sepByVecLoop(s, p, sep, out, ctxCell, savedCommitted)
             },
-            None -> {
-                if (isCommitted(st)) None
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
                 else {
-                    cellSet(st.pos, before);
-                    if (savedCommitted) setCommitted(st, true) else ();
-                    Some(out)
+                    curRestore(s, snap);
+                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    Ok(out)
                 }
             },
         },
@@ -1035,68 +1422,75 @@ def sepByVecLoop(
 }
 
 /// Parse zero or more `p` separated by `sep` into a `Vec a`.
-pub def sepByVec(p: Parser a, sep: Parser s): Parser (Vec a) = match (p, sep) {
-    (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> {
+pub def sepByVec(p: Parser s a, sep: Parser s sepT): Parser s (Vec a) =
+    (s: s) -> {
         let out: Vec a = vecNew();
-        let savedPos = cellGet(st.pos);
-        let savedCommitted = isCommitted(st);
-        if (savedCommitted) clearCommitted(st) else ();
-        match fp(st) {
-            None -> {
-                if (isCommitted(st)) None
+        let snap = curSave(s);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        match p(s) {
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
                 else {
-                    cellSet(st.pos, savedPos);
-                    if (savedCommitted) setCommitted(st, true) else ();
-                    Some(out)
+                    curRestore(s, snap);
+                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    Ok(out)
                 }
             },
-            Some(first) -> {
+            Ok(first) -> {
                 vecPush(out, first);
-                sepByVecLoop(st, fp, fs, out, savedCommitted)
+                sepByVecLoop(s, p, sep, out, ctxCell, savedCommitted)
             },
         }
-    }),
-}
+    }
 
 /// Parse one or more `p` separated by `sep` into a `Vec a`.
-pub def sepBy1Vec(p: Parser a, sep: Parser s): Parser (Vec a) = match (p, sep) {
-    (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> match fp(st) {
-        None -> None,
-        Some(first) -> {
-            let out: Vec a = vecNew();
-            vecPush(out, first);
-            let savedCommitted = isCommitted(st);
-            sepByVecLoop(st, fp, fs, out, savedCommitted)
-        },
-    }),
-}
+pub def sepBy1Vec(p: Parser s a, sep: Parser s sepT): Parser s (Vec a) =
+    (s: s) -> {
+        let first = p(s)?;
+        let out: Vec a = vecNew();
+        vecPush(out, first);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        sepByVecLoop(s, p, sep, out, ctxCell, savedCommitted)
+    }
+
+/// Parse zero or more `p` separated by and optionally terminated by `sep` into a `Vec a`.
+pub def sepEndByVec(p: Parser s a, sep: Parser s sepT): Parser s (Vec a) =
+    (s: s) -> {
+        let out = sepByVec(p, sep)(s)?;
+        let _ = opt(sep)(s)?;
+        Ok(out)
+    }
 
 def sepByListLoop(
-    st: ParseState,
-    fp: ParseState -> Option a,
-    fs: ParseState -> Option s,
+    s: s,
+    p: Parser s a,
+    sep: Parser s sepT,
     acc: List a,
+    ctxCell: Cell CursorCtx,
     savedCommitted: Bool
-): Option (List a) = {
-    let before = cellGet(st.pos);
-    clearCommitted(st);
-    match fs(st) {
-        None -> {
-            if (isCommitted(st)) None
+): Result (List a) ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match sep(s) {
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(e)
             else {
-                cellSet(st.pos, before);
-                if (savedCommitted) setCommitted(st, true) else ();
-                Some(listRev(acc))
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(listRev(acc))
             }
         },
-        Some(_) -> match fp(st) {
-            Some(v) -> sepByListLoop(st, fp, fs, Cons(v, acc), savedCommitted),
-            None -> {
-                if (isCommitted(st)) None
+        Ok(_) -> match p(s) {
+            Ok(v) -> sepByListLoop(s, p, sep, Cons(v, acc), ctxCell, savedCommitted),
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
                 else {
-                    cellSet(st.pos, before);
-                    if (savedCommitted) setCommitted(st, true) else ();
-                    Some(listRev(acc))
+                    curRestore(s, snap);
+                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    Ok(listRev(acc))
                 }
             },
         },
@@ -1104,67 +1498,70 @@ def sepByListLoop(
 }
 
 /// Parse zero or more `p` separated by `sep` into a `List a`.
-pub def sepBy(p: Parser a, sep: Parser s): Parser (List a) = match (p, sep) {
-    (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> {
-        let savedPos = cellGet(st.pos);
-        let savedCommitted = isCommitted(st);
-        if (savedCommitted) clearCommitted(st) else ();
-        match fp(st) {
-            None -> {
-                if (isCommitted(st)) None
+pub def sepBy(p: Parser s a, sep: Parser s sepT): Parser s (List a) =
+    (s: s) -> {
+        let snap = curSave(s);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        match p(s) {
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
                 else {
-                    cellSet(st.pos, savedPos);
-                    if (savedCommitted) setCommitted(st, true) else ();
-                    Some(Nil)
+                    curRestore(s, snap);
+                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    Ok(Nil)
                 }
             },
-            Some(first) -> sepByListLoop(st, fp, fs, Cons(first, Nil), savedCommitted),
+            Ok(first) -> sepByListLoop(s, p, sep, Cons(first, Nil), ctxCell, savedCommitted),
         }
-    }),
-}
+    }
 
 /// Parse one or more `p` separated by `sep` into a `List a`.
-pub def sepBy1(p: Parser a, sep: Parser s): Parser (List a) = match (p, sep) {
-    (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> match fp(st) {
-        None -> None,
-        Some(first) -> {
-            let savedCommitted = isCommitted(st);
-            sepByListLoop(st, fp, fs, Cons(first, Nil), savedCommitted)
-        },
-    }),
-}
+pub def sepBy1(p: Parser s a, sep: Parser s sepT): Parser s (List a) =
+    (s: s) -> {
+        let first = p(s)?;
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        sepByListLoop(s, p, sep, Cons(first, Nil), ctxCell, savedCommitted)
+    }
 
-/// Parse zero or more `p` separated by (and optionally terminated by) `sep` into a `List a`.
-pub def sepEndBy(p: Parser a, sep: Parser s): Parser (List a) =
-    seqLeft(sepBy(p, sep), optional(sep))
+/// Parse zero or more `p` separated by and optionally terminated by `sep` into a `List a`.
+pub def sepEndBy(p: Parser s a, sep: Parser s sepT): Parser s (List a) =
+    (s: s) -> {
+        let out = sepBy(p, sep)(s)?;
+        let _ = opt(sep)(s)?;
+        Ok(out)
+    }
 
 def foldSepByLoop(
-    st: ParseState,
-    fp: ParseState -> Option a,
-    fs: ParseState -> Option s,
+    s: s,
+    p: Parser s a,
+    sep: Parser s sepT,
     step: (b, a) -> b,
     acc: b,
+    ctxCell: Cell CursorCtx,
     savedCommitted: Bool
-): Option b = {
-    let before = cellGet(st.pos);
-    clearCommitted(st);
-    match fs(st) {
-        None -> {
-            if (isCommitted(st)) None
+): Result b ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match sep(s) {
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(e)
             else {
-                cellSet(st.pos, before);
-                if (savedCommitted) setCommitted(st, true) else ();
-                Some(acc)
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(acc)
             }
         },
-        Some(_) -> match fp(st) {
-            Some(v) -> foldSepByLoop(st, fp, fs, step, step(acc, v), savedCommitted),
-            None -> {
-                if (isCommitted(st)) None
+        Ok(_) -> match p(s) {
+            Ok(v) -> foldSepByLoop(s, p, sep, step, step(acc, v), ctxCell, savedCommitted),
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
                 else {
-                    cellSet(st.pos, before);
-                    if (savedCommitted) setCommitted(st, true) else ();
-                    Some(acc)
+                    curRestore(s, snap);
+                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    Ok(acc)
                 }
             },
         },
@@ -1172,89 +1569,83 @@ def foldSepByLoop(
 }
 
 /// Streaming left-fold over zero or more `p` separated by `sep`.
-pub def foldSepBy(p: Parser a, sep: Parser s, init: () -> b, step: (b, a) -> b): Parser b =
-    match (p, sep) {
-        (MkParser(fp), MkParser(fs)) -> MkParser((st: ParseState) -> {
-            let acc0 = init();
-            let savedPos = cellGet(st.pos);
-            let savedCommitted = isCommitted(st);
-            if (savedCommitted) clearCommitted(st) else ();
-            match fp(st) {
-                None -> {
-                    if (isCommitted(st)) None
-                    else {
-                        cellSet(st.pos, savedPos);
-                        if (savedCommitted) setCommitted(st, true) else ();
-                        Some(acc0)
-                    }
-                },
-                Some(first) -> foldSepByLoop(st, fp, fs, step, step(acc0, first), savedCommitted),
-            }
-        }),
+pub def foldSepBy(p: Parser s a, sep: Parser s sepT, init: () -> b, step: (b, a) -> b): Parser s b =
+    (s: s) -> {
+        let acc0 = init();
+        let snap = curSave(s);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        match p(s) {
+            Err(e) -> {
+                if (ctxIsCommitted(ctxCell)) Err(e)
+                else {
+                    curRestore(s, snap);
+                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    Ok(acc0)
+                }
+            },
+            Ok(first) -> foldSepByLoop(s, p, sep, step, step(acc0, first), ctxCell, savedCommitted),
+        }
     }
 
-def countVecLoop(st: ParseState, fp: ParseState -> Option a, out: Vec a, rem: Int): Option (Vec a) =
-    if (rem <= 0) Some(out)
-    else match fp(st) {
-        Some(v) -> {
-            vecPush(out, v);
-            countVecLoop(st, fp, out, rem - 1)
-        },
-        None -> None,
+def countVecLoop(s: s, p: Parser s a, out: Vec a, rem: Int): Result (Vec a) ParseFail =
+    if (rem <= 0) Ok(out)
+    else {
+        let v = p(s)?;
+        vecPush(out, v);
+        countVecLoop(s, p, out, rem - 1)
     }
 
 /// Parse exactly `n` occurrences of `p` into a `Vec a`.
-pub def countVec(n: Int, p: Parser a): Parser (Vec a) = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> countVecLoop(st, fp, vecNew(), n)),
-}
+pub def countVec(n: Int, p: Parser s a): Parser s (Vec a) =
+    (s: s) -> countVecLoop(s, p, vecNew(), n)
 
-def countListLoop(st: ParseState, fp: ParseState -> Option a, acc: List a, rem: Int): Option (List a) =
-    if (rem <= 0) Some(listRev(acc))
-    else match fp(st) {
-        Some(v) -> countListLoop(st, fp, Cons(v, acc), rem - 1),
-        None -> None,
+def countListLoop(s: s, p: Parser s a, acc: List a, rem: Int): Result (List a) ParseFail =
+    if (rem <= 0) Ok(listRev(acc))
+    else {
+        let v = p(s)?;
+        countListLoop(s, p, Cons(v, acc), rem - 1)
     }
 
 /// Parse exactly `n` occurrences of `p` into a `List a`.
-pub def count(n: Int, p: Parser a): Parser (List a) = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> countListLoop(st, fp, Nil, n)),
-}
+pub def count(n: Int, p: Parser s a): Parser s (List a) =
+    (s: s) -> countListLoop(s, p, Nil, n)
 
 def chainl1Loop(
-    st: ParseState,
-    ft: ParseState -> Option a,
-    fop: ParseState -> Option ((a, a) -> a),
+    s: s,
+    term: Parser s a,
+    op: Parser s ((a, a) -> a),
     acc: a,
+    ctxCell: Cell CursorCtx,
     savedCommitted: Bool
-): Option a = {
-    let before = cellGet(st.pos);
-    clearCommitted(st);
-    match fop(st) {
-        None -> {
-            if (isCommitted(st)) None
+): Result a ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match op(s) {
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(e)
             else {
-                cellSet(st.pos, before);
-                if (savedCommitted) setCommitted(st, true) else ();
-                Some(acc)
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(acc)
             }
         },
-        Some(combine) -> match ft(st) {
-            Some(rhs) -> chainl1Loop(st, ft, fop, combine(acc, rhs), savedCommitted),
-            None -> None,
+        Ok(combine) -> {
+            let rhs = term(s)?;
+            chainl1Loop(s, term, op, combine(acc, rhs), ctxCell, savedCommitted)
         },
     }
 }
 
-/// Left-associative infix operator chain: `term (op term)*` (self-TCO, zero list allocation).
-pub def chainl1(term: Parser a, op: Parser ((a, a) -> a)): Parser a = match (term, op) {
-    (MkParser(ft), MkParser(fop)) -> MkParser((st: ParseState) -> match ft(st) {
-        None -> None,
-        Some(first) -> {
-            let savedCommitted = isCommitted(st);
-            chainl1Loop(st, ft, fop, first, savedCommitted)
-        },
-    }),
-}
+/// Left-associative infix chain `term (op term)*` (self-TCO, zero list allocation).
+pub def chainl1(term: Parser s a, op: Parser s ((a, a) -> a)): Parser s a =
+    (s: s) -> {
+        let first = term(s)?;
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        chainl1Loop(s, term, op, first, ctxCell, savedCommitted)
+    }
 
 def foldRightChain(
     vals: Vec a,
@@ -1272,134 +1663,469 @@ def foldRightChain(
     }
 
 def chainr1Collect(
-    st: ParseState,
-    ft: ParseState -> Option a,
-    fop: ParseState -> Option ((a, a) -> a),
+    s: s,
+    term: Parser s a,
+    op: Parser s ((a, a) -> a),
     vals: Vec a,
     ops: Vec ((a, a) -> a),
     first: a,
+    ctxCell: Cell CursorCtx,
     savedCommitted: Bool
-): Option a = {
-    let before = cellGet(st.pos);
-    clearCommitted(st);
-    match fop(st) {
-        None -> {
-            if (isCommitted(st)) None
+): Result a ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match op(s) {
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(e)
             else {
-                cellSet(st.pos, before);
-                if (savedCommitted) setCommitted(st, true) else ();
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
                 let nOps = vecLen(ops);
                 let lastVal = vecGetOr(vals, nOps, first);
                 let noop: (a, a) -> a = (x, _) -> x;
-                Some(foldRightChain(vals, ops, first, noop, nOps - 1, lastVal))
+                Ok(foldRightChain(vals, ops, first, noop, nOps - 1, lastVal))
             }
         },
-        Some(combine) -> match ft(st) {
-            Some(rhs) -> {
-                vecPush(ops, combine);
-                vecPush(vals, rhs);
-                chainr1Collect(st, ft, fop, vals, ops, first, savedCommitted)
-            },
-            None -> None,
+        Ok(combine) -> {
+            let rhs = term(s)?;
+            vecPush(ops, combine);
+            vecPush(vals, rhs);
+            chainr1Collect(s, term, op, vals, ops, first, ctxCell, savedCommitted)
         },
     }
 }
 
-/// Right-associative infix operator chain: `term (op term)*`.
-pub def chainr1(term: Parser a, op: Parser ((a, a) -> a)): Parser a = match (term, op) {
-    (MkParser(ft), MkParser(fop)) -> MkParser((st: ParseState) -> match ft(st) {
-        None -> None,
-        Some(first) -> {
-            let vals: Vec a = vecNew();
-            let ops: Vec ((a, a) -> a) = vecNew();
-            vecPush(vals, first);
-            let savedCommitted = isCommitted(st);
-            chainr1Collect(st, ft, fop, vals, ops, first, savedCommitted)
-        },
-    }),
-}
-
-// ============================================================================
-// O(1) First-Byte Dispatch Combinators
-// ============================================================================
-
-/// Peek the next byte (`0..255`, or `-1` on EOF) and dispatch to a parser without backtracking.
-pub def dispatch(f: Int -> Parser a): Parser a = MkParser((st: ParseState) -> {
-    let b = statePeek(st);
-    match f(b) {
-        MkParser(fp) -> fp(st),
-    }
-})
-
-def fillByteTable(tbl: MutArray (ParseState -> Option a), entries: List (Int, Parser a)): Void =
-    match entries {
-        Nil -> (),
-        Cons(entry, rest) -> {
-            match entry {
-                (b, MkParser(fp)) -> if (b >= 0 && b < 128) arraySet(tbl, b, fp) else (),
-            };
-            fillByteTable(tbl, rest)
-        },
+/// Right-associative infix chain `term (op term)*`.
+pub def chainr1(term: Parser s a, op: Parser s ((a, a) -> a)): Parser s a =
+    (s: s) -> {
+        let first = term(s)?;
+        let vals: Vec a = vecNew();
+        let ops: Vec ((a, a) -> a) = vecNew();
+        vecPush(vals, first);
+        let ctxCell = curCtx(s);
+        let savedCommitted = ctxIsCommitted(ctxCell);
+        chainr1Collect(s, term, op, vals, ops, first, ctxCell, savedCommitted)
     }
 
-/// Precomputed O(1) ASCII jump table (128 entries) dispatching on the next byte without consuming it.
-/// Bytes outside `0..127` (including EOF `-1`) or unlisted bytes invoke `defaultP`.
-pub def byteTable(defaultP: Parser a, entries: List (Int, Parser a)): Parser a = match defaultP {
-    MkParser(defaultFn) -> {
-        let tbl = arrayNew(128, defaultFn);
-        fillByteTable(tbl, entries);
-        MkParser((st: ParseState) -> {
-            let i = cellGet(st.pos);
-            if (i < st.len) {
-                let b = strByteAt(st.src, i);
-                if (b >= 0 && b < 128) {
-                    let fp = arrayGet(tbl, b);
-                    fp(st)
-                } else {
-                    defaultFn(st)
-                }
-            } else {
-                defaultFn(st)
-            }
-        })
+// ============================================================================
+// First-Class Dynamic Pratt Expression Precedence Engine (`pratt`)
+// ============================================================================
+
+/// Precedence (`>= 1`) and associativity descriptor returned by an `infixOp` parser in `pratt`.
+pub data InfixInfo op {
+    InfixInfo {
+        op: op,
+        prec: Int,
+        rightAssoc: Bool,
     },
 }
 
-// ============================================================================
-// High-Speed Register-Loop Byte & Token Leaf Scanners
-// ============================================================================
-
-/// Succeed iff the cursor is at the end of input.
-pub def eof(): Parser Void = MkParser((st: ParseState) ->
-    if (cellGet(st.pos) >= st.len) Some(())
-    else stateFail(st, "end of input")
-)
-
-/// Return the current byte offset without consuming input.
-pub def position(): Parser Int = MkParser((st: ParseState) -> Some(cellGet(st.pos)))
-
-/// Peek the next byte (`0..255`, or `-1` at EOF) without consuming input.
-pub def peekByte(): Parser Int = MkParser((st: ParseState) -> Some(statePeek(st)))
-
-/// Consume and return any single byte (`0..255`).
-pub def anyByte(): Parser Int = MkParser((st: ParseState) -> {
-    let i = cellGet(st.pos);
-    if (i >= st.len) stateFail(st, "any byte")
-    else {
-        cellSet(st.pos, i + 1);
-        Some(strByteAt(st.src, i))
+def prattPostfixLoop(
+    s: s,
+    postfixStep: (s, e) -> Result (Option e) ParseFail,
+    ctxCell: Cell CursorCtx,
+    savedCommitted: Bool,
+    acc: e
+): Result e ParseFail = {
+    let snap = curSave(s);
+    ctxSetCommitted(ctxCell, false);
+    match postfixStep(s, acc) {
+        Ok(Some(nextAcc)) -> {
+            if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+            prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, nextAcc)
+        },
+        Ok(None) -> {
+            curRestore(s, snap);
+            if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+            Ok(acc)
+        },
+        Err(err) -> {
+            if (ctxIsCommitted(ctxCell)) Err(err)
+            else {
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(acc)
+            }
+        },
     }
-})
+}
 
-/// Consume and return any single ASCII/byte `Char`.
-pub def anyChar(): Parser Char = MkParser((st: ParseState) -> {
-    let i = cellGet(st.pos);
-    if (i >= st.len) stateFail(st, "any character")
-    else {
-        cellSet(st.pos, i + 1);
-        Some(intToChar(strByteAt(st.src, i)))
+def prattInfixLoop(
+    s: s,
+    minPrec: Int,
+    prefix: Parser s e,
+    postfixStep: (s, e) -> Result (Option e) ParseFail,
+    infixOp: Parser s (InfixInfo op),
+    combine: (e, op, e) -> e,
+    ctxCell: Cell CursorCtx,
+    savedCommitted: Bool,
+    lhs: e
+): Result e ParseFail = {
+    let snap = curSave(s);
+    let savedCtx = cellGet(ctxCell);
+    ctxSetCommitted(ctxCell, false);
+    match infixOp(s) {
+        Err(err) -> {
+            if (ctxIsCommitted(ctxCell)) Err(err)
+            else {
+                curRestore(s, snap);
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                Ok(lhs)
+            }
+        },
+        Ok(info) -> {
+            if (info.prec < minPrec) {
+                curRestore(s, snap);
+                cellSet(ctxCell, savedCtx);
+                Ok(lhs)
+            } else {
+                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                let nextMin = if (info.rightAssoc) info.prec else info.prec + 1;
+                let rhs0 = prefix(s)?;
+                let rhsPost = prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, rhs0)?;
+                let rhs = prattInfixLoop(s, nextMin, prefix, postfixStep, infixOp, combine, ctxCell, savedCommitted, rhsPost)?;
+                let nextLhs = combine(lhs, info.op, rhs);
+                prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, savedCommitted, nextLhs)
+            }
+        },
     }
-})
+}
+
+def prattRun(
+    s: s,
+    minPrec: Int,
+    prefix: Parser s e,
+    postfixStep: (s, e) -> Result (Option e) ParseFail,
+    infixOp: Parser s (InfixInfo op),
+    combine: (e, op, e) -> e
+): Result e ParseFail = {
+    let lhs0 = prefix(s)?;
+    let ctxCell = curCtx(s);
+    let savedCommitted = ctxIsCommitted(ctxCell);
+    let lhs = prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, lhs0)?;
+    prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, savedCommitted, lhs)
+}
+
+/// Dynamic Pratt expression parser starting at `minPrec` (useful inside `prefix` for unary operators).
+pub def prattPrec(
+    minPrec: Int,
+    prefix: Parser s e,
+    postfixStep: (s, e) -> Result (Option e) ParseFail,
+    infixOp: Parser s (InfixInfo op),
+    combine: (e, op, e) -> e
+): Parser s e =
+    (s: s) -> prattRun(s, minPrec, prefix, postfixStep, infixOp, combine)
+
+/// Full Pratt expression parser supporting prefix primaries/unary ops, postfix chains, and dynamic infix precedence.
+pub def pratt(
+    prefix: Parser s e,
+    postfixStep: (s, e) -> Result (Option e) ParseFail,
+    infixOp: Parser s (InfixInfo op),
+    combine: (e, op, e) -> e
+): Parser s e =
+    (s: s) -> prattRun(s, 1, prefix, postfixStep, infixOp, combine)
+
+/// Pratt expression parser for prefix + dynamic infix operators (when no postfix step is needed).
+pub def prattInfix(
+    prefix: Parser s e,
+    infixOp: Parser s (InfixInfo op),
+    combine: (e, op, e) -> e
+): Parser s e =
+    (s: s) -> prattRun(s, 1, prefix, (_: s, _: e) -> Ok(None), infixOp, combine)
+
+// ============================================================================
+// Multi-Error Synchronization (`recover`)
+// ============================================================================
+
+def syncRecoverLoop(s: s, syncUntil: Parser s sync, ctxCell: Cell CursorCtx): Void =
+    if (curAtEnd(s)) ()
+    else {
+        let snap = curSave(s);
+        let savedCtx = cellGet(ctxCell);
+        ctxSetCommitted(ctxCell, false);
+        match syncUntil(s) {
+            Ok(_) -> cellSet(ctxCell, savedCtx),
+            Err(_) -> {
+                curRestore(s, snap);
+                cellSet(ctxCell, savedCtx);
+                curAdvanceOne(s);
+                syncRecoverLoop(s, syncUntil, ctxCell)
+            },
+        }
+    }
+
+/// Run `p`; on failure, record a `ParseError` into the cursor's diagnostic log, synchronize
+/// forward until `curAtEnd(s)` or `syncUntil(s)` succeeds, and return `Ok(fallback(errSpan))`.
+///
+/// Always advances by at least one token/byte (unless at EOF) so `manyVec(recover(...))` terminates.
+pub def recover(
+    p: Parser s a,
+    syncUntil: Parser s sync,
+    fallback: Span -> a
+): Parser s a =
+    (s: s) ->
+        if (curAtEnd(s)) p(s)
+        else {
+            let entrySnap = curSave(s);
+            let startOff = curOffset(s);
+            match p(s) {
+                Ok(v) -> Ok(v),
+                Err(_) -> {
+                    let err = finishErrorFor(s);
+                    let ctxCell = curCtx(s);
+                    let m = cellGet(ctxCell);
+                    cellSet(ctxCell, CursorCtx {
+                        fileId: m.fileId,
+                        committed: false,
+                        nl: m.nl,
+                        errPos: curOffset(s),
+                        furthestPos: -1,
+                        sourceName: m.sourceName,
+                        errExpected: "valid input",
+                        errHint: "",
+                        furthestExpected: "valid input",
+                        furthestHint: "",
+                        diagsRev: Cons(err, m.diagsRev),
+                    });
+                    syncRecoverLoop(s, syncUntil, ctxCell);
+                    if (!curMoved(s, entrySnap) && !curAtEnd(s)) {
+                        curAdvanceOne(s)
+                    } else ();
+                    Ok(fallback(spanFrom(s, startOff)))
+                },
+            }
+        }
+
+// ============================================================================
+// Token Stream Primitives (`TokCursor t`) & `tokenizeWith`
+// ============================================================================
+
+/// Peek the next `TokEntry t` without consuming it (`pushed` tokens take priority).
+pub def peekTok(s: TokCursor t): Option (TokEntry t) = match cellGet(s.pushed) {
+    Cons(e, _) -> Some(e),
+    Nil -> {
+        let i = cellGet(s.idx);
+        if (i < s.count) Some(immArrayGet(s.tokens, i)) else None
+    },
+}
+
+/// Peek the kind `t` of the next token without consuming it.
+pub def peekTokKind(s: TokCursor t): Option t = match peekTok(s) {
+    Some(e) -> Some(e.kind),
+    None -> None,
+}
+
+/// Return `true` iff the next token exists and equals `target`.
+pub def atTok(s: TokCursor t, target: t): Bool = match peekTok(s) {
+    Some(e) -> e.kind == target,
+    None -> false,
+}
+
+/// Return `true` iff the next token exists and its kind satisfies `pred`.
+pub def atTokIf(s: TokCursor t, pred: t -> Bool): Bool = match peekTok(s) {
+    Some(e) -> pred(e.kind),
+    None -> false,
+}
+
+def nthInList(xs: List a, k: Int): (Option a, Int) = match xs {
+    Nil -> (None, k),
+    Cons(x, rest) ->
+        if (k <= 0) (Some(x), 0)
+        else nthInList(rest, k - 1),
+}
+
+/// Arbitrary `k`-token lookahead (`k == 0` is `peekTok`) across both `pushed` and `tokens`.
+pub def peekNthTok(s: TokCursor t, k: Int): Option (TokEntry t) =
+    if (k < 0) None
+    else {
+        let (hit, rem) = nthInList(cellGet(s.pushed), k);
+        match hit {
+            Some(e) -> Some(e),
+            None -> {
+                let targetIdx = cellGet(s.idx) + rem;
+                if (targetIdx < s.count) Some(immArrayGet(s.tokens, targetIdx))
+                else None
+            },
+        }
+    }
+
+/// Push a synthetic/split token onto the front of `s` (snapshot-safe under `<|>` / `opt` / `backtrack`).
+///
+/// Ideal for context-sensitive splitting of `>>` into `>` + `>` when closing nested generic types.
+pub def pushToken(s: TokCursor t, entry: TokEntry t): Void =
+    cellSet(s.pushed, Cons(entry, cellGet(s.pushed)))
+
+/// Consume and return the next `TokEntry t`, or fail at EOF.
+pub def bumpTok(s: TokCursor t): Result (TokEntry t) ParseFail = match cellGet(s.pushed) {
+    Cons(e, rest) -> {
+        cellSet(s.pushed, rest);
+        cellSet(s.lastEnd, e.span.end);
+        Ok(e)
+    },
+    Nil -> {
+        let i = cellGet(s.idx);
+        if (i < s.count) {
+            let e = immArrayGet(s.tokens, i);
+            cellSet(s.idx, i + 1);
+            cellSet(s.lastEnd, e.span.end);
+            Ok(e)
+        } else {
+            ctxFailAt(s.ctx, strLen(s.src), "token", "")
+        }
+    },
+}
+
+/// Succeed iff the token stream is at EOF.
+pub def tokEof(s: TokCursor t): Result Void ParseFail =
+    if (curAtEnd(s)) Ok(())
+    else ctxFailAt(s.ctx, curOffset(s), "end of input", "")
+
+/// Consume an exact token `target`, returning its `Span` (direct-style: `eatTok(s, TkLet)?`).
+pub def eatTok(s: TokCursor t, target: t): Result Span ParseFail = match peekTok(s) {
+    Some(e) ->
+        if (e.kind == target) {
+            let _ = bumpTok(s)?;
+            Ok(e.span)
+        } else {
+            let descFn = s.describeTok;
+            ctxFailAt(s.ctx, e.span.start, descFn(target), "")
+        },
+    None -> {
+        let descFn = s.describeTok;
+        ctxFailAt(s.ctx, strLen(s.src), descFn(target), "")
+    },
+}
+
+/// Consume an exact token `target`, attaching diagnostic `hint` on mismatch.
+pub def expectTok(s: TokCursor t, target: t, hint: String): Result Span ParseFail = match peekTok(s) {
+    Some(e) ->
+        if (e.kind == target) {
+            let _ = bumpTok(s)?;
+            Ok(e.span)
+        } else {
+            let descFn = s.describeTok;
+            ctxFailAt(s.ctx, e.span.start, descFn(target), hint)
+        },
+    None -> {
+        let descFn = s.describeTok;
+        ctxFailAt(s.ctx, strLen(s.src), descFn(target), hint)
+    },
+}
+
+/// Consume the next token if `pred(entry.kind)` holds.
+pub def eatTokIf(s: TokCursor t, pred: t -> Bool, expected: String): Result (TokEntry t) ParseFail =
+    match peekTok(s) {
+        Some(e) ->
+            if (pred(e.kind)) bumpTok(s)
+            else ctxFailAt(s.ctx, e.span.start, expected, ""),
+        None -> ctxFailAt(s.ctx, strLen(s.src), expected, ""),
+    }
+
+/// Consume the next token if `pred(entry.kind)` holds, attaching `hint` on mismatch.
+pub def expectTokIf(s: TokCursor t, pred: t -> Bool, expected: String, hint: String): Result (TokEntry t) ParseFail =
+    match peekTok(s) {
+        Some(e) ->
+            if (pred(e.kind)) bumpTok(s)
+            else ctxFailAt(s.ctx, e.span.start, expected, hint),
+        None -> ctxFailAt(s.ctx, strLen(s.src), expected, hint),
+    }
+
+/// Match and extract payload from the next token via `extract: t -> Option a`, returning `(span, value)`.
+pub def matchTok(s: TokCursor t, extract: t -> Option a, expected: String): Result (Span, a) ParseFail =
+    match peekTok(s) {
+        Some(e) -> match extract(e.kind) {
+            Some(v) -> {
+                let _ = bumpTok(s)?;
+                Ok((e.span, v))
+            },
+            None -> ctxFailAt(s.ctx, e.span.start, expected, ""),
+        },
+        None -> ctxFailAt(s.ctx, strLen(s.src), expected, ""),
+    }
+
+/// Match and extract payload from the next token via `extract`, attaching `hint` on mismatch.
+pub def expectMatchTok(
+    s: TokCursor t,
+    extract: t -> Option a,
+    expected: String,
+    hint: String
+): Result (Span, a) ParseFail =
+    match peekTok(s) {
+        Some(e) -> match extract(e.kind) {
+            Some(v) -> {
+                let _ = bumpTok(s)?;
+                Ok((e.span, v))
+            },
+            None -> ctxFailAt(s.ctx, e.span.start, expected, hint),
+        },
+        None -> ctxFailAt(s.ctx, strLen(s.src), expected, hint),
+    }
+
+/// Combinator matching exact token `target` and returning its `Span`.
+pub def tok(target: t): TokParser t Span =
+    (s: TokCursor t) -> eatTok(s, target)
+
+/// Combinator matching and discarding exact token `target`.
+pub def skipTok(target: t): TokParser t Void =
+    (s: TokCursor t) -> {
+        let _ = eatTok(s, target)?;
+        Ok(())
+    }
+
+/// Combinator matching any token whose kind satisfies `pred`.
+pub def tokIf(pred: t -> Bool, expected: String): TokParser t (TokEntry t) =
+    (s: TokCursor t) -> eatTokIf(s, pred, expected)
+
+/// Combinator extracting `a` from the next token via `extract`.
+pub def tokMap(extract: t -> Option a, expected: String): TokParser t a =
+    (s: TokCursor t) -> {
+        let (_, v) = matchTok(s, extract, expected)?;
+        Ok(v)
+    }
+
+// ============================================================================
+// Low-Level `ByteCursor` Accessors & Direct-Style Step Helpers
+// ============================================================================
+
+/// Underlying input string of `s`.
+pub def byteSrc(s: ByteCursor): String = s.src
+
+/// Total byte length of `s`.
+pub def byteLen(s: ByteCursor): Int = s.len
+
+/// Current byte offset of `s`.
+pub def bytePos(s: ByteCursor): Int = cellGet(s.pos)
+
+/// Set the byte offset of `s` directly.
+pub def byteSetPos(s: ByteCursor, nextPos: Int): Void = cellSet(s.pos, nextPos)
+
+/// Peek the next byte (`0..255`), or `-1` at EOF.
+pub def bytePeek(s: ByteCursor): Int = {
+    let i = cellGet(s.pos);
+    if (i >= s.len) -1 else strByteAt(s.src, i)
+}
+
+/// Consume and return the next byte (`0..255`), or `-1` at EOF.
+pub def byteBump(s: ByteCursor): Int = {
+    let i = cellGet(s.pos);
+    if (i >= s.len) -1
+    else {
+        cellSet(s.pos, i + 1);
+        strByteAt(s.src, i)
+    }
+}
+
+/// Record a failure at `bytePos(s)` and return `Err(ParseFail(pos))`.
+pub def byteFail(s: ByteCursor, expected: String): Result a ParseFail =
+    ctxFailAt(s.ctx, cellGet(s.pos), expected, "")
+
+/// Record a failure with `hint` at `bytePos(s)` and return `Err(ParseFail(pos))`.
+pub def byteFailHint(s: ByteCursor, expected: String, hint: String): Result a ParseFail =
+    ctxFailAt(s.ctx, cellGet(s.pos), expected, hint)
+
+/// Record a failure at an explicit byte `offset` and return `Err(ParseFail(offset))`.
+pub def byteFailAt(s: ByteCursor, offset: Int, expected: String): Result a ParseFail =
+    ctxFailAt(s.ctx, offset, expected, "")
 
 def byteLabel(b: Int): String =
     if (b == 10) "'\\n'"
@@ -1414,99 +2140,212 @@ def byteLabel(b: Int): String =
         bufToString(buf)
     } else "byte " + intToStr(b)
 
-/// Match an exact byte `b` (zero allocation at parse time).
-pub def byte(b: Int): Parser Int = {
+def matchTagLoop(src: String, start: Int, lit: String, m: Int, k: Int): Bool =
+    if (k >= m) true
+    else if (strByteAt(src, start + k) != strByteAt(lit, k)) false
+    else matchTagLoop(src, start, lit, m, k + 1)
+
+/// Direct-style step: consume exact byte `b` (zero closure allocation).
+pub def eatByte(s: ByteCursor, b: Int, expected: String): Result Void ParseFail = {
+    let i = cellGet(s.pos);
+    if (i < s.len && strByteAt(s.src, i) == b) {
+        cellSet(s.pos, i + 1);
+        Ok(())
+    } else ctxFailAt(s.ctx, i, expected, "")
+}
+
+/// Direct-style step: consume exact byte `b` or fail with `expected` + `hint`.
+pub def expectByte(s: ByteCursor, b: Int, expected: String, hint: String): Result Void ParseFail = {
+    let i = cellGet(s.pos);
+    if (i < s.len && strByteAt(s.src, i) == b) {
+        cellSet(s.pos, i + 1);
+        Ok(())
+    } else ctxFailAt(s.ctx, i, expected, hint)
+}
+
+/// Direct-style step: consume exact `Char` `c` (zero closure allocation).
+pub def eatChar(s: ByteCursor, c: Char): Result Void ParseFail = {
+    let b = charToInt(c);
+    let i = cellGet(s.pos);
+    if (i < s.len && strByteAt(s.src, i) == b) {
+        cellSet(s.pos, i + 1);
+        Ok(())
+    } else ctxFailAt(s.ctx, i, byteLabel(b), "")
+}
+
+/// Direct-style step: consume exact `Char` `c` or fail with `hint`.
+pub def expectChar(s: ByteCursor, c: Char, hint: String): Result Void ParseFail = {
+    let b = charToInt(c);
+    let i = cellGet(s.pos);
+    if (i < s.len && strByteAt(s.src, i) == b) {
+        cellSet(s.pos, i + 1);
+        Ok(())
+    } else ctxFailAt(s.ctx, i, byteLabel(b), hint)
+}
+
+/// Direct-style step: consume exact string `lit` (zero closure allocation).
+pub def eatTag(s: ByteCursor, lit: String): Result Void ParseFail = {
+    let m = strLen(lit);
+    let start = cellGet(s.pos);
+    if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+        cellSet(s.pos, start + m);
+        Ok(())
+    } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", "")
+}
+
+// ============================================================================
+// O(1) First-Byte Dispatch Combinators (`ByteCursor`)
+// ============================================================================
+
+/// Peek the next byte (`0..255`, or `-1` on EOF) and dispatch to a parser without backtracking.
+pub def dispatch(f: Int -> ByteParser a): ByteParser a =
+    (s: ByteCursor) -> {
+        let fp = f(bytePeek(s));
+        fp(s)
+    }
+
+def fillByteTable(tbl: MutArray (ByteParser a), entries: List (Int, ByteParser a)): Void =
+    match entries {
+        Nil -> (),
+        Cons(entry, rest) -> {
+            let (b, fp) = entry;
+            if (b >= 0 && b < 128) arraySet(tbl, b, fp) else ();
+            fillByteTable(tbl, rest)
+        },
+    }
+
+/// Precomputed O(1) ASCII jump table (128 entries) dispatching on the next byte without consuming it.
+pub def byteTable(defaultP: ByteParser a, entries: List (Int, ByteParser a)): ByteParser a = {
+    let tbl = arrayNew(128, defaultP);
+    fillByteTable(tbl, entries);
+    let frozen = arrayFreeze(tbl);
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (b >= 0 && b < 128) {
+                let fp = immArrayGet(frozen, b);
+                fp(s)
+            } else defaultP(s)
+        } else defaultP(s)
+    }
+}
+
+// ============================================================================
+// High-Speed Register-Loop, Clinger & SIMD Scanners (`ByteCursor`)
+// ============================================================================
+
+/// Succeed iff `ByteCursor` is at the end of input (works as `eof(s)?` or combinator `eof`).
+pub def eof(s: ByteCursor): Result Void ParseFail =
+    if (cellGet(s.pos) >= s.len) Ok(())
+    else byteFail(s, "end of input")
+
+/// Return the current byte offset without consuming input.
+pub def position(s: ByteCursor): Result Int ParseFail =
+    Ok(cellGet(s.pos))
+
+/// Peek the next byte (`0..255`, or `-1` at EOF) without consuming input.
+pub def peekByte(s: ByteCursor): Result Int ParseFail =
+    Ok(bytePeek(s))
+
+/// Consume and return any single byte (`0..255`).
+pub def anyByte(s: ByteCursor): Result Int ParseFail = {
+    let i = cellGet(s.pos);
+    if (i >= s.len) byteFail(s, "any byte")
+    else {
+        cellSet(s.pos, i + 1);
+        Ok(strByteAt(s.src, i))
+    }
+}
+
+/// Consume and return any single ASCII/byte `Char`.
+pub def anyChar(s: ByteCursor): Result Char ParseFail = {
+    let i = cellGet(s.pos);
+    if (i >= s.len) byteFail(s, "any character")
+    else {
+        cellSet(s.pos, i + 1);
+        Ok(intToChar(strByteAt(s.src, i)))
+    }
+}
+
+/// Match an exact byte `b` (precomputes label once at combinator construction).
+pub def byte(b: Int): ByteParser Int = {
     let lbl = byteLabel(b);
-    MkParser((st: ParseState) -> {
-        let i = cellGet(st.pos);
-        if (i < st.len && strByteAt(st.src, i) == b) {
-            cellSet(st.pos, i + 1);
-            Some(b)
-        } else {
-            stateFail(st, lbl)
-        }
-    })
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len && strByteAt(s.src, i) == b) {
+            cellSet(s.pos, i + 1);
+            Ok(b)
+        } else byteFail(s, lbl)
+    }
 }
 
 /// Match and discard an exact byte `b` (zero allocation at parse time).
-pub def skipByte(b: Int): Parser Void = {
+pub def skipByte(b: Int): ByteParser Void = {
     let lbl = byteLabel(b);
-    MkParser((st: ParseState) -> {
-        let i = cellGet(st.pos);
-        if (i < st.len && strByteAt(st.src, i) == b) {
-            cellSet(st.pos, i + 1);
-            Some(())
-        } else {
-            stateFail(st, lbl)
-        }
-    })
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len && strByteAt(s.src, i) == b) {
+            cellSet(s.pos, i + 1);
+            Ok(())
+        } else byteFail(s, lbl)
+    }
 }
 
-/// Match an exact `Char` (zero allocation at parse time).
-pub def char(c: Char): Parser Char = {
+/// Match an exact `Char` `c` (zero allocation at parse time).
+pub def char(c: Char): ByteParser Char = {
     let b = charToInt(c);
     let lbl = byteLabel(b);
-    MkParser((st: ParseState) -> {
-        let i = cellGet(st.pos);
-        if (i < st.len && strByteAt(st.src, i) == b) {
-            cellSet(st.pos, i + 1);
-            Some(c)
-        } else {
-            stateFail(st, lbl)
-        }
-    })
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len && strByteAt(s.src, i) == b) {
+            cellSet(s.pos, i + 1);
+            Ok(c)
+        } else byteFail(s, lbl)
+    }
 }
 
-/// Match and discard an exact `Char` (zero allocation at parse time).
-pub def skipChar(c: Char): Parser Void = skipByte(charToInt(c))
+/// Match and discard an exact `Char` `c` (zero allocation at parse time).
+pub def skipChar(c: Char): ByteParser Void = skipByte(charToInt(c))
 
 /// Match a single byte satisfying `pred`.
-pub def satisfyByte(pred: Int -> Bool, expected: String): Parser Int = MkParser((st: ParseState) -> {
-    let i = cellGet(st.pos);
-    if (i < st.len) {
-        let b = strByteAt(st.src, i);
-        if (pred(b)) {
-            cellSet(st.pos, i + 1);
-            Some(b)
-        } else {
-            stateFail(st, expected)
-        }
-    } else {
-        stateFail(st, expected)
+pub def satisfyByte(pred: Int -> Bool, expected: String): ByteParser Int =
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (pred(b)) {
+                cellSet(s.pos, i + 1);
+                Ok(b)
+            } else byteFail(s, expected)
+        } else byteFail(s, expected)
     }
-})
 
 /// Match a single `Char` satisfying `pred`.
-pub def satisfy(pred: Char -> Bool, expected: String): Parser Char = MkParser((st: ParseState) -> {
-    let i = cellGet(st.pos);
-    if (i < st.len) {
-        let c = intToChar(strByteAt(st.src, i));
-        if (pred(c)) {
-            cellSet(st.pos, i + 1);
-            Some(c)
-        } else {
-            stateFail(st, expected)
-        }
-    } else {
-        stateFail(st, expected)
+pub def satisfy(pred: Char -> Bool, expected: String): ByteParser Char =
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let c = intToChar(strByteAt(s.src, i));
+            if (pred(c)) {
+                cellSet(s.pos, i + 1);
+                Ok(c)
+            } else byteFail(s, expected)
+        } else byteFail(s, expected)
     }
-})
 
 /// Match a single byte in the inclusive range `[lo, hi]`.
-pub def byteRange(lo: Int, hi: Int, expected: String): Parser Int = MkParser((st: ParseState) -> {
-    let i = cellGet(st.pos);
-    if (i < st.len) {
-        let b = strByteAt(st.src, i);
-        if (b >= lo && b <= hi) {
-            cellSet(st.pos, i + 1);
-            Some(b)
-        } else {
-            stateFail(st, expected)
-        }
-    } else {
-        stateFail(st, expected)
+pub def byteRange(lo: Int, hi: Int, expected: String): ByteParser Int =
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (b >= lo && b <= hi) {
+                cellSet(s.pos, i + 1);
+                Ok(b)
+            } else byteFail(s, expected)
+        } else byteFail(s, expected)
     }
-})
 
 def buildByteSet(chars: String, n: Int, k: Int, tbl: MutArray Bool): Void =
     if (k >= n) ()
@@ -1517,139 +2356,133 @@ def buildByteSet(chars: String, n: Int, k: Int, tbl: MutArray Bool): Void =
     }
 
 /// Match any byte present in `chars` using a precomputed 256-entry O(1) lookup table.
-pub def oneOf(chars: String): Parser Int = {
+pub def oneOf(chars: String): ByteParser Int = {
     let tbl = arrayNew(256, false);
     buildByteSet(chars, strLen(chars), 0, tbl);
+    let frozen = arrayFreeze(tbl);
     let lbl = "one of \"" + chars + "\"";
-    MkParser((st: ParseState) -> {
-        let i = cellGet(st.pos);
-        if (i < st.len) {
-            let b = strByteAt(st.src, i);
-            if (b >= 0 && b < 256 && arrayGet(tbl, b)) {
-                cellSet(st.pos, i + 1);
-                Some(b)
-            } else {
-                stateFail(st, lbl)
-            }
-        } else {
-            stateFail(st, lbl)
-        }
-    })
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (b >= 0 && b < 256 && immArrayGet(frozen, b)) {
+                cellSet(s.pos, i + 1);
+                Ok(b)
+            } else byteFail(s, lbl)
+        } else byteFail(s, lbl)
+    }
 }
 
 /// Match any byte NOT present in `chars` using a precomputed 256-entry O(1) lookup table.
-pub def noneOf(chars: String): Parser Int = {
+pub def noneOf(chars: String): ByteParser Int = {
     let tbl = arrayNew(256, false);
     buildByteSet(chars, strLen(chars), 0, tbl);
+    let frozen = arrayFreeze(tbl);
     let lbl = "none of \"" + chars + "\"";
-    MkParser((st: ParseState) -> {
-        let i = cellGet(st.pos);
-        if (i < st.len) {
-            let b = strByteAt(st.src, i);
-            if (!(b >= 0 && b < 256 && arrayGet(tbl, b))) {
-                cellSet(st.pos, i + 1);
-                Some(b)
-            } else {
-                stateFail(st, lbl)
-            }
-        } else {
-            stateFail(st, lbl)
-        }
-    })
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (!(b >= 0 && b < 256 && immArrayGet(frozen, b))) {
+                cellSet(s.pos, i + 1);
+                Ok(b)
+            } else byteFail(s, lbl)
+        } else byteFail(s, lbl)
+    }
 }
 
-def matchTagLoop(src: String, start: Int, lit: String, m: Int, k: Int): Bool =
-    if (k >= m) true
-    else if (strByteAt(src, start + k) != strByteAt(lit, k)) false
-    else matchTagLoop(src, start, lit, m, k + 1)
-
 /// Match an exact string literal by direct byte comparison (zero allocation at parse time).
-pub def tag(lit: String): Parser String = {
+pub def tag(lit: String): ByteParser String = {
     let m = strLen(lit);
     let lbl = "\"" + lit + "\"";
-    MkParser((st: ParseState) -> {
-        let start = cellGet(st.pos);
-        if (start + m <= st.len && matchTagLoop(st.src, start, lit, m, 0)) {
-            cellSet(st.pos, start + m);
-            Some(lit)
-        } else {
-            stateFail(st, lbl)
-        }
-    })
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+            cellSet(s.pos, start + m);
+            Ok(lit)
+        } else byteFail(s, lbl)
+    }
 }
 
 /// Match and discard an exact string literal by direct byte comparison (zero allocation).
-pub def skipTag(lit: String): Parser Void = {
+pub def skipTag(lit: String): ByteParser Void = {
     let m = strLen(lit);
     let lbl = "\"" + lit + "\"";
-    MkParser((st: ParseState) -> {
-        let start = cellGet(st.pos);
-        if (start + m <= st.len && matchTagLoop(st.src, start, lit, m, 0)) {
-            cellSet(st.pos, start + m);
-            Some(())
-        } else {
-            stateFail(st, lbl)
-        }
-    })
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+            cellSet(s.pos, start + m);
+            Ok(())
+        } else byteFail(s, lbl)
+    }
 }
 
-/// Consume exactly `n` bytes and return them as a zero-copy `String` slice.
-pub def takeN(n: Int): Parser String = {
+/// Consume exactly `n` bytes and return them as an O(1) zero-copy `String` slice.
+pub def takeN(n: Int): ByteParser String = {
     let lbl = intToStr(n) + " bytes";
-    MkParser((st: ParseState) -> {
-        let start = cellGet(st.pos);
-        if (n < 0 || start + n > st.len) {
-            stateFail(st, lbl)
-        } else {
-            cellSet(st.pos, start + n);
-            Some(ptrSliceFromStr(st.src, start, n))
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        if (n < 0 || start + n > s.len) byteFail(s, lbl)
+        else {
+            cellSet(s.pos, start + n);
+            Ok(ptrSliceFromStr(s.src, start, n))
         }
-    })
+    }
 }
+
+/// Run `p` on `ByteCursor` and return the exact zero-copy input slice it consumed.
+pub def recognize(p: ByteParser a): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let _ = p(s)?;
+        Ok(ptrSliceFromStr(s.src, start, cellGet(s.pos) - start))
+    }
 
 def scanWhileLoop(src: String, len: Int, pred: Int -> Bool, i: Int): Int =
     if (i < len && pred(strByteAt(src, i))) scanWhileLoop(src, len, pred, i + 1)
     else i
 
 /// Consume zero or more bytes satisfying `pred` and return an O(1) slice.
-pub def takeWhile(pred: Int -> Bool): Parser String = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanWhileLoop(st.src, st.len, pred, start);
-    cellSet(st.pos, end);
-    Some(ptrSliceFromStr(st.src, start, end - start))
-})
+pub def takeWhile(pred: Int -> Bool): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanWhileLoop(s.src, s.len, pred, start);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
+    }
 
 /// Consume one or more bytes satisfying `pred` and return an O(1) slice.
-pub def takeWhile1(pred: Int -> Bool, expected: String): Parser String = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanWhileLoop(st.src, st.len, pred, start);
-    if (end == start) {
-        stateFail(st, expected)
-    } else {
-        cellSet(st.pos, end);
-        Some(ptrSliceFromStr(st.src, start, end - start))
+pub def takeWhile1(pred: Int -> Bool, expected: String): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanWhileLoop(s.src, s.len, pred, start);
+        if (end == start) byteFail(s, expected)
+        else {
+            cellSet(s.pos, end);
+            Ok(ptrSliceFromStr(s.src, start, end - start))
+        }
     }
-})
 
 /// Skip zero or more bytes satisfying `pred` (zero allocation).
-pub def skipWhile(pred: Int -> Bool): Parser Void = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanWhileLoop(st.src, st.len, pred, start);
-    if (end != start) cellSet(st.pos, end) else ();
-    Some(())
-})
+pub def skipWhile(pred: Int -> Bool): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanWhileLoop(s.src, s.len, pred, start);
+        if (end != start) cellSet(s.pos, end) else ();
+        Ok(())
+    }
 
 /// Skip one or more bytes satisfying `pred` (zero allocation).
-pub def skipWhile1(pred: Int -> Bool, expected: String): Parser Void = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanWhileLoop(st.src, st.len, pred, start);
-    if (end == start) {
-        stateFail(st, expected)
-    } else {
-        cellSet(st.pos, end);
-        Some(())
+pub def skipWhile1(pred: Int -> Bool, expected: String): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanWhileLoop(s.src, s.len, pred, start);
+        if (end == start) byteFail(s, expected)
+        else {
+            cellSet(s.pos, end);
+            Ok(())
+        }
     }
-})
 
 def scanUntilByteScalar(src: String, len: Int, stop: Int, i: Int): Int =
     if (i < len && strByteAt(src, i) != stop) scanUntilByteScalar(src, len, stop, i + 1)
@@ -1681,27 +2514,27 @@ def scanUntilByteSimd(src: String, len: Int, stop32: U8x32, stop16: U8x16, stop:
     }
 
 /// Consume bytes until `stop` byte (not consumed) or EOF, returning an O(1) zero-copy slice (32B/iter SIMD).
-pub def takeUntilByte(stop: Int): Parser String = {
+pub def takeUntilByte(stop: Int): ByteParser String = {
     let stop32: U8x32 = splat(stop);
     let stop16: U8x16 = splat(stop);
-    MkParser((st: ParseState) -> {
-        let start = cellGet(st.pos);
-        let end = scanUntilByteSimd(st.src, st.len, stop32, stop16, stop, start);
-        cellSet(st.pos, end);
-        Some(ptrSliceFromStr(st.src, start, end - start))
-    })
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanUntilByteSimd(s.src, s.len, stop32, stop16, stop, start);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
+    }
 }
 
 /// Skip bytes until `stop` byte (not consumed) or EOF (zero allocation, 32B/iter SIMD).
-pub def skipUntilByte(stop: Int): Parser Void = {
+pub def skipUntilByte(stop: Int): ByteParser Void = {
     let stop32: U8x32 = splat(stop);
     let stop16: U8x16 = splat(stop);
-    MkParser((st: ParseState) -> {
-        let start = cellGet(st.pos);
-        let end = scanUntilByteSimd(st.src, st.len, stop32, stop16, stop, start);
-        if (end != start) cellSet(st.pos, end) else ();
-        Some(())
-    })
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanUntilByteSimd(s.src, s.len, stop32, stop16, stop, start);
+        if (end != start) cellSet(s.pos, end) else ();
+        Ok(())
+    }
 }
 
 def skipSpacesScalar(src: String, len: Int, i: Int): Int =
@@ -1721,37 +2554,37 @@ def skipSpacesSimd(src: String, len: Int, i: Int): Int =
         else skipSpacesSimd(src, len, i + 16)
     } else skipSpacesScalar(src, len, i)
 
-def skipSpacesRaw(st: ParseState): Void = {
-    let i = cellGet(st.pos);
-    if (i < st.len) {
-        let c = strByteAt(st.src, i);
+def skipSpacesRaw(s: ByteCursor): Void = {
+    let i = cellGet(s.pos);
+    if (i < s.len) {
+        let c = strByteAt(s.src, i);
         if (c == 32 || c == 9 || c == 10 || c == 13) {
-            cellSet(st.pos, skipSpacesSimd(st.src, st.len, i + 1))
+            cellSet(s.pos, skipSpacesSimd(s.src, s.len, i + 1))
         } else ()
     } else ()
 }
 
 /// Inline SIMD-accelerated ASCII whitespace skipper (`' '`, `'\t'`, `'\n'`, `'\r'`; zero allocation).
-pub def skipSpaces(): Parser Void = MkParser((st: ParseState) -> {
-    skipSpacesRaw(st);
-    Some(())
-})
+pub def skipSpaces(s: ByteCursor): Result Void ParseFail = {
+    skipSpacesRaw(s);
+    Ok(())
+}
 
 /// SIMD-accelerated skipper requiring at least one ASCII whitespace byte.
-pub def skipSpaces1(): Parser Void = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
+pub def skipSpaces1(s: ByteCursor): Result Void ParseFail = {
+    let start = cellGet(s.pos);
     let end =
-        if (start < st.len) {
-            let c = strByteAt(st.src, start);
-            if (c == 32 || c == 9 || c == 10 || c == 13) skipSpacesSimd(st.src, st.len, start + 1)
+        if (start < s.len) {
+            let c = strByteAt(s.src, start);
+            if (c == 32 || c == 9 || c == 10 || c == 13) skipSpacesSimd(s.src, s.len, start + 1)
             else start
         } else start;
-    if (end == start) stateFail(st, "whitespace")
+    if (end == start) byteFail(s, "whitespace")
     else {
-        cellSet(st.pos, end);
-        Some(())
+        cellSet(s.pos, end);
+        Ok(())
     }
-})
+}
 
 def skipHorizScalar(src: String, len: Int, i: Int): Int =
     if (i >= len) i
@@ -1770,37 +2603,211 @@ def skipHorizSimd(src: String, len: Int, i: Int): Int =
     } else skipHorizScalar(src, len, i)
 
 /// SIMD-accelerated horizontal whitespace skipper (`' '` and `'\t'`).
-pub def skipHorizontalSpaces(): Parser Void = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
+pub def skipHorizontalSpaces(s: ByteCursor): Result Void ParseFail = {
+    let start = cellGet(s.pos);
     let end =
-        if (start < st.len) {
-            let c = strByteAt(st.src, start);
-            if (c == 32 || c == 9) skipHorizSimd(st.src, st.len, start + 1)
+        if (start < s.len) {
+            let c = strByteAt(s.src, start);
+            if (c == 32 || c == 9) skipHorizSimd(s.src, s.len, start + 1)
             else start
         } else start;
-    if (end != start) cellSet(st.pos, end) else ();
-    Some(())
-})
-
-/// Run `p` and consume any trailing ASCII whitespace (zero re-boxing, O(1) fast path when no ws).
-pub def lexeme(p: Parser a): Parser a = match p {
-    MkParser(fp) -> MkParser((st: ParseState) -> {
-        let res = fp(st);
-        match res {
-            Some(_) -> {
-                skipSpacesRaw(st);
-                res
-            },
-            None -> None,
-        }
-    }),
+    if (end != start) cellSet(s.pos, end) else ();
+    Ok(())
 }
 
+def skipSpacesTrackNlScalar(src: String, len: Int, i: Int, sawNl: Bool): (Int, Bool) =
+    if (i >= len) (i, sawNl)
+    else {
+        let c = strByteAt(src, i);
+        if (c == 10) skipSpacesTrackNlScalar(src, len, i + 1, true)
+        else if (c == 32 || c == 9 || c == 13) skipSpacesTrackNlScalar(src, len, i + 1, sawNl)
+        else (i, sawNl)
+    }
+
+def skipTriviaLoop(
+    src: String,
+    len: Int,
+    commentPrefix: String,
+    cmLen: Int,
+    nl32: U8x32,
+    nl16: U8x16,
+    i: Int,
+    sawNl: Bool
+): (Int, Bool) =
+    if (i >= len) (i, sawNl)
+    else {
+        let (afterWs, wsNl) = skipSpacesTrackNlScalar(src, len, i, sawNl);
+        if (cmLen > 0 && afterWs + cmLen <= len && matchTagLoop(src, afterWs, commentPrefix, cmLen, 0)) {
+            let lineEnd = scanUntilByteSimd(src, len, nl32, nl16, 10, afterWs + cmLen);
+            if (lineEnd < len) {
+                skipTriviaLoop(src, len, commentPrefix, cmLen, nl32, nl16, lineEnd + 1, true)
+            } else {
+                (lineEnd, wsNl)
+            }
+        } else {
+            (afterWs, wsNl)
+        }
+    }
+
+/// Skip ASCII whitespace and optional line comments (`lineCommentPrefix`, e.g. `"//"` or `""`),
+/// updating `hadNewline(s)` to `true` iff at least one `'\n'` was crossed.
+pub def skipTrivia(s: ByteCursor, lineCommentPrefix: String): Void = {
+    let start = cellGet(s.pos);
+    let cmLen = strLen(lineCommentPrefix);
+    if (start >= s.len) {
+        ctxSetNl(s.ctx, false)
+    } else {
+        let c0 = strByteAt(s.src, start);
+        let isWs = c0 == 32 || c0 == 9 || c0 == 10 || c0 == 13;
+        let isCm = cmLen > 0 && c0 == strByteAt(lineCommentPrefix, 0);
+        if (!isWs && !isCm) {
+            ctxSetNl(s.ctx, false)
+        } else {
+            let nl32: U8x32 = splat(10);
+            let nl16: U8x16 = splat(10);
+            let (end, sawNl) = skipTriviaLoop(s.src, s.len, lineCommentPrefix, cmLen, nl32, nl16, start, false);
+            cellSet(s.pos, end);
+            ctxSetNl(s.ctx, sawNl)
+        }
+    }
+}
+
+def copyVecToMutToks(v: Vec (TokEntry t), out: MutArray (TokEntry t), n: Int, idx: Int): Void =
+    if (idx >= n) ()
+    else {
+        match vecGet(v, idx) {
+            Some(item) -> arraySet(out, idx, item),
+            None -> (),
+        };
+        copyVecToMutToks(v, out, n, idx + 1)
+    }
+
+def freezeTokVec(v: Vec (TokEntry t)): ImmArray (TokEntry t) = {
+    let n = vecLen(v);
+    match vecGet(v, 0) {
+        None -> arrayFreeze(arrayNewZeroed(0)),
+        Some(first) -> {
+            let arr = arrayNew(n, first);
+            copyVecToMutToks(v, arr, n, 1);
+            arrayFreeze(arr)
+        },
+    }
+}
+
+def tokenizeLoop(
+    s: ByteCursor,
+    tokP: ByteParser t,
+    skipTriviaFn: ByteCursor -> Void,
+    fileId: Int,
+    out: Vec (TokEntry t)
+): Result (ImmArray (TokEntry t)) ParseError = {
+    ctxSetNl(s.ctx, false);
+    skipTriviaFn(s);
+    let start = cellGet(s.pos);
+    if (start >= s.len) {
+        Ok(freezeTokVec(out))
+    } else {
+        let m = cellGet(s.ctx);
+        let nl = m.nl;
+        match tokP(s) {
+            Ok(kind) -> {
+                let end = cellGet(s.pos);
+                if (end <= start) {
+                    let _: Result Void ParseFail = ctxFailAt(s.ctx, start, "non-empty token", "");
+                    Err(finishErrorFor(s))
+                } else {
+                    vecPush(out, TokEntry {
+                        kind: kind,
+                        span: Span { fileId: fileId, start: start, end: end },
+                        hadNewline: nl,
+                    });
+                    tokenizeLoop(s, tokP, skipTriviaFn, fileId, out)
+                }
+            },
+            Err(_) -> Err(finishErrorFor(s)),
+        }
+    }
+}
+
+/// Lex `src` into an `ImmArray (TokEntry t)` using `tokP` and `skipTriviaFn`, recording exact
+/// per-token byte `Span`s and `hadNewline` flags in a single pass.
+pub def tokenizeWith(
+    tokP: ByteParser t,
+    skipTriviaFn: ByteCursor -> Void,
+    sourceName: String,
+    fileId: Int,
+    src: String
+): Result (ImmArray (TokEntry t)) ParseError = {
+    let s = newByteCursor(src, sourceName, fileId);
+    let out: Vec (TokEntry t) = vecWithCap((s.len >>> 2) + 8);
+    tokenizeLoop(s, tokP, skipTriviaFn, fileId, out)
+}
+
+/// Convenience lexer using `skipTrivia(s, lineCommentPrefix)` (pass `""` for whitespace-only).
+pub def tokenize(
+    tokP: ByteParser t,
+    lineCommentPrefix: String,
+    sourceName: String,
+    src: String
+): Result (ImmArray (TokEntry t)) ParseError =
+    tokenizeWith(tokP, (s: ByteCursor) -> skipTrivia(s, lineCommentPrefix), sourceName, 0, src)
+
+/// Run `p` on `ByteCursor` and consume any trailing ASCII whitespace.
+pub def lexeme(p: ByteParser a): ByteParser a =
+    (s: ByteCursor) -> {
+        let v = p(s)?;
+        skipSpacesRaw(s);
+        Ok(v)
+    }
+
+/// Direct-style step: run `p(s)` and consume trailing ASCII whitespace without building a closure.
+pub def lex(s: ByteCursor, p: ByteParser a): Result a ParseFail = {
+    let v = p(s)?;
+    skipSpacesRaw(s);
+    Ok(v)
+}
+
+/// Run `p` on `ByteCursor` and skip trailing whitespace + `lineCommentPrefix` comments, updating `hadNewline`.
+pub def lexemeTrivia(p: ByteParser a, lineCommentPrefix: String): ByteParser a =
+    (s: ByteCursor) -> {
+        let v = p(s)?;
+        skipTrivia(s, lineCommentPrefix);
+        Ok(v)
+    }
+
 /// Match `lit` followed by trailing ASCII whitespace, returning `lit`.
-pub def symbol(lit: String): Parser String = lexeme(tag(lit))
+pub def symbol(lit: String): ByteParser String = lexeme(tag(lit))
 
 /// Match and discard `lit` followed by trailing ASCII whitespace.
-pub def skipSymbol(lit: String): Parser Void = lexeme(skipTag(lit))
+pub def skipSymbol(lit: String): ByteParser Void = lexeme(skipTag(lit))
+
+/// Direct-style step: match `lit` + trailing ASCII whitespace (zero closure allocation).
+pub def eatSymbol(s: ByteCursor, lit: String): Result Void ParseFail = {
+    let m = strLen(lit);
+    let start = cellGet(s.pos);
+    if (m == 1) {
+        if (start < s.len && strByteAt(s.src, start) == strByteAt(lit, 0)) {
+            cellSet(s.pos, start + 1);
+            skipSpacesRaw(s);
+            Ok(())
+        } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", "")
+    } else if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+        cellSet(s.pos, start + m);
+        skipSpacesRaw(s);
+        Ok(())
+    } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", "")
+}
+
+/// Direct-style step: match `lit` + trailing ASCII whitespace, attaching `hint` on mismatch.
+pub def expectSymbol(s: ByteCursor, lit: String, hint: String): Result Void ParseFail = {
+    let m = strLen(lit);
+    let start = cellGet(s.pos);
+    if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+        cellSet(s.pos, start + m);
+        skipSpacesRaw(s);
+        Ok(())
+    } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", hint)
+}
 
 def scanIdentScalar(src: String, len: Int, i: Int): Int =
     if (i < len && isIdentContByte(strByteAt(src, i))) scanIdentScalar(src, len, i + 1)
@@ -1828,29 +2835,30 @@ def scanIdentSimd(src: String, len: Int, start: Int): Int =
         else scanIdentScalar(src, len, cellGet(cur))
     }
 
-/// Fast SIMD-accelerated ASCII identifier parser (`[A-Za-z_][A-Za-z0-9_]*`, O(1) slice).
-pub def ident(): Parser String = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    if (start >= st.len || !isIdentStartByte(strByteAt(st.src, start))) {
-        stateFail(st, "identifier")
+/// Fast SIMD-accelerated ASCII identifier scanner (`[A-Za-z_][A-Za-z0-9_]*`, O(1) slice).
+pub def ident(s: ByteCursor): Result String ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || !isIdentStartByte(strByteAt(s.src, start))) {
+        byteFail(s, "identifier")
     } else {
-        let end = scanIdentSimd(st.src, st.len, start + 1);
-        cellSet(st.pos, end);
-        Some(ptrSliceFromStr(st.src, start, end - start))
+        let end = scanIdentSimd(s.src, s.len, start + 1);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
     }
-})
+}
 
-/// Zero-copy `Span` variant of `ident()` (zero heap string allocation).
-pub def identSpan(): Parser Span = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    if (start >= st.len || !isIdentStartByte(strByteAt(st.src, start))) {
-        stateFail(st, "identifier")
+/// Zero-copy `Span` variant of `ident` (zero heap string allocation).
+pub def identSpan(s: ByteCursor): Result Span ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || !isIdentStartByte(strByteAt(s.src, start))) {
+        byteFail(s, "identifier")
     } else {
-        let end = scanIdentSimd(st.src, st.len, start + 1);
-        cellSet(st.pos, end);
-        Some(Span { start: start, end: end })
+        let end = scanIdentSimd(s.src, s.len, start + 1);
+        cellSet(s.pos, end);
+        let m = cellGet(s.ctx);
+        Ok(Span { fileId: m.fileId, start: start, end: end })
     }
-})
+}
 
 def scanBoundedIntLoop(src: String, len: Int, limit: Int64, i: Int, acc: Int64): (Int, Int64, Bool) =
     if (i >= len) (i, acc, false)
@@ -1863,45 +2871,42 @@ def scanBoundedIntLoop(src: String, len: Int, limit: Int64, i: Int, acc: Int64):
         } else (i, acc, false)
     }
 
-/// Fast unsigned decimal `Int` parser (direct arithmetic accumulation, zero string allocation).
-pub def uint(): Parser Int = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    if (start >= st.len || !isDigitByte(strByteAt(st.src, start))) {
-        stateFail(st, "unsigned integer")
+/// Fast unsigned decimal `Int` scanner (direct register accumulation, zero string allocation).
+pub def uint(s: ByteCursor): Result Int ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || !isDigitByte(strByteAt(s.src, start))) {
+        byteFail(s, "unsigned integer")
     } else {
-        let (end, acc, overflow) = scanBoundedIntLoop(st.src, st.len, intToI64(2147483647), start, intToI64(0));
-        if (overflow) {
-            stateFailAt(st, start, "32-bit unsigned integer")
-        } else {
-            cellSet(st.pos, end);
-            Some(i64ToInt(acc))
+        let (end, acc, overflow) = scanBoundedIntLoop(s.src, s.len, intToI64(2147483647), start, intToI64(0));
+        if (overflow) byteFailAt(s, start, "32-bit unsigned integer")
+        else {
+            cellSet(s.pos, end);
+            Ok(i64ToInt(acc))
         }
     }
-})
+}
 
-/// Fast signed decimal `Int` parser (direct arithmetic accumulation, zero string allocation).
-pub def decInt(): Parser Int = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    if (start >= st.len) {
-        stateFail(st, "integer")
-    } else {
-        let neg = strByteAt(st.src, start) == 45;
+/// Fast signed decimal `Int` scanner (direct register accumulation, zero string allocation).
+pub def decInt(s: ByteCursor): Result Int ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len) byteFail(s, "integer")
+    else {
+        let neg = strByteAt(s.src, start) == 45;
         let dStart = if (neg) start + 1 else start;
-        if (dStart >= st.len || !isDigitByte(strByteAt(st.src, dStart))) {
-            stateFail(st, "integer")
+        if (dStart >= s.len || !isDigitByte(strByteAt(s.src, dStart))) {
+            byteFail(s, "integer")
         } else {
             let limit = if (neg) intToI64(2147483647) + intToI64(1) else intToI64(2147483647);
-            let (end, acc, overflow) = scanBoundedIntLoop(st.src, st.len, limit, dStart, intToI64(0));
-            if (overflow) {
-                stateFailAt(st, start, "32-bit integer")
-            } else {
-                cellSet(st.pos, end);
-                if (neg) Some(i64ToInt(intToI64(0) - acc))
-                else Some(i64ToInt(acc))
+            let (end, acc, overflow) = scanBoundedIntLoop(s.src, s.len, limit, dStart, intToI64(0));
+            if (overflow) byteFailAt(s, start, "32-bit integer")
+            else {
+                cellSet(s.pos, end);
+                if (neg) Ok(i64ToInt(intToI64(0) - acc))
+                else Ok(i64ToInt(acc))
             }
         }
     }
-})
+}
 
 def scanInt64Loop(src: String, len: Int, i: Int, acc: Int64): (Int, Int64) =
     if (i >= len) (i, acc)
@@ -1911,23 +2916,22 @@ def scanInt64Loop(src: String, len: Int, i: Int, acc: Int64): (Int, Int64) =
         else (i, acc)
     }
 
-/// Fast signed decimal `Int64` parser (direct arithmetic accumulation, zero string allocation).
-pub def decInt64(): Parser Int64 = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    if (start >= st.len) {
-        stateFail(st, "64-bit integer")
-    } else {
-        let neg = strByteAt(st.src, start) == 45;
+/// Fast signed decimal `Int64` scanner (direct register accumulation, zero string allocation).
+pub def decInt64(s: ByteCursor): Result Int64 ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len) byteFail(s, "64-bit integer")
+    else {
+        let neg = strByteAt(s.src, start) == 45;
         let dStart = if (neg) start + 1 else start;
-        if (dStart >= st.len || !isDigitByte(strByteAt(st.src, dStart))) {
-            stateFail(st, "64-bit integer")
+        if (dStart >= s.len || !isDigitByte(strByteAt(s.src, dStart))) {
+            byteFail(s, "64-bit integer")
         } else {
-            let (end, acc) = scanInt64Loop(st.src, st.len, dStart, intToI64(0));
-            cellSet(st.pos, end);
-            if (neg) Some(intToI64(0) - acc) else Some(acc)
+            let (end, acc) = scanInt64Loop(s.src, s.len, dStart, intToI64(0));
+            cellSet(s.pos, end);
+            if (neg) Ok(intToI64(0) - acc) else Ok(acc)
         }
     }
-})
+}
 
 def hexDigitVal(b: Int): Int =
     if (b >= 48 && b <= 57) b - 48
@@ -1943,17 +2947,17 @@ def scanHexLoop(src: String, len: Int, i: Int, acc: Int64): (Int, Int64) =
         else (i, acc)
     }
 
-/// Fast hexadecimal unsigned `Int` parser (one or more `[0-9a-fA-F]`, zero string allocation).
-pub def hexInt(): Parser Int = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    if (start >= st.len || hexDigitVal(strByteAt(st.src, start)) < 0) {
-        stateFail(st, "hexadecimal integer")
+/// Fast hexadecimal unsigned `Int` scanner (one or more `[0-9a-fA-F]`, zero string allocation).
+pub def hexInt(s: ByteCursor): Result Int ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || hexDigitVal(strByteAt(s.src, start)) < 0) {
+        byteFail(s, "hexadecimal integer")
     } else {
-        let (end, acc) = scanHexLoop(st.src, st.len, start, intToI64(0));
-        cellSet(st.pos, end);
-        Some(i64ToInt(acc))
+        let (end, acc) = scanHexLoop(s.src, s.len, start, intToI64(0));
+        cellSet(s.pos, end);
+        Ok(i64ToInt(acc))
     }
-})
+}
 
 def pow10Exact(e: Int): Float =
     if (e <= 11) {
@@ -2035,70 +3039,68 @@ def scanExpDigitsLoop(src: String, len: Int, i: Int, acc: Int): (Int, Int) =
         }
     }
 
-/// Fast floating-point literal parser (`-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`).
+/// Fast floating-point literal scanner (`-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`).
 ///
 /// Uses Clinger's IEEE-754 exact register fast path (`mant <= 2^53 - 1` and `|exp10| <= 22`)
-/// to compute `Float` with zero substring allocation, falling back to `parseFloat` on
-/// >53-bit mantissas or extreme exponents for 100% round-trip exactness.
-pub def floatLit(): Parser Float = {
+/// with zero substring allocation, falling back to `parseFloat` only on >53-bit mantissas
+/// or extreme exponents for 100% bit-exact IEEE-754 rounding.
+pub def floatLit(s: ByteCursor): Result Float ParseFail = {
     let thresh: Int64 = intToI64(900719925) * intToI64(1000000) + intToI64(474099);
-    MkParser((st: ParseState) -> {
-        let start = cellGet(st.pos);
-        let neg = start < st.len && strByteAt(st.src, start) == 45;
-        let i0 = if (neg) start + 1 else start;
-        let (i1, m1, adj1, ex1) = scanFloatMantLoop(st.src, st.len, thresh, i0, intToI64(0), 0, false, true);
-        if (i1 == i0) {
-            stateFail(st, "number")
+    let start = cellGet(s.pos);
+    let neg = start < s.len && strByteAt(s.src, start) == 45;
+    let i0 = if (neg) start + 1 else start;
+    let (i1, m1, adj1, ex1) = scanFloatMantLoop(s.src, s.len, thresh, i0, intToI64(0), 0, false, true);
+    if (i1 == i0) {
+        byteFail(s, "number")
+    } else {
+        let (i2, m2, adj2, ex2) =
+            if (i1 < s.len && strByteAt(s.src, i1) == 46) {
+                let (fEnd, fm, fadj, fex) = scanFloatMantLoop(s.src, s.len, thresh, i1 + 1, m1, adj1, true, ex1);
+                if (fEnd == i1 + 1) (-1, fm, fadj, false) else (fEnd, fm, fadj, fex)
+            } else (i1, m1, adj1, ex1);
+        if (i2 < 0) {
+            byteFailAt(s, start, "number")
         } else {
-            let (i2, m2, adj2, ex2) =
-                if (i1 < st.len && strByteAt(st.src, i1) == 46) {
-                    let (fEnd, fm, fadj, fex) = scanFloatMantLoop(st.src, st.len, thresh, i1 + 1, m1, adj1, true, ex1);
-                    if (fEnd == i1 + 1) (-1, fm, fadj, false) else (fEnd, fm, fadj, fex)
-                } else (i1, m1, adj1, ex1);
-            if (i2 < 0) {
-                stateFailAt(st, start, "number")
-            } else {
-                let (i3, exp10, ex3) =
-                    if (i2 < st.len && (strByteAt(st.src, i2) == 101 || strByteAt(st.src, i2) == 69)) {
-                        let e0 = i2 + 1;
-                        let (expNeg, e1) =
-                            if (e0 < st.len && strByteAt(st.src, e0) == 45) (true, e0 + 1)
-                            else if (e0 < st.len && strByteAt(st.src, e0) == 43) (false, e0 + 1)
-                            else (false, e0);
-                        let (eEnd, expMag) = scanExpDigitsLoop(st.src, st.len, e1, 0);
-                        if (eEnd == e1) (-1, 0, false)
-                        else {
-                            let signedExp = if (expNeg) 0 - expMag else expMag;
-                            let totalExp = adj2 + signedExp;
-                            (eEnd, totalExp, ex2 && expMag < 10000)
-                        }
-                    } else (i2, adj2, ex2);
-                if (i3 < 0) {
-                    stateFailAt(st, start, "number")
-                } else if (ex3 && exp10 >= -22 && exp10 <= 22) {
-                    cellSet(st.pos, i3);
-                    if (m2 == intToI64(0)) {
-                        Some(if (neg) -0.0 else 0.0)
-                    } else {
-                        let mf = u53ToFloat(m2);
-                        let mag =
-                            if (exp10 == 0) mf
-                            else if (exp10 > 0) mf * pow10Exact(exp10)
-                            else mf / pow10Exact(0 - exp10);
-                        Some(if (neg) -mag else mag)
+            let (i3, exp10, ex3) =
+                if (i2 < s.len && (strByteAt(s.src, i2) == 101 || strByteAt(s.src, i2) == 69)) {
+                    let e0 = i2 + 1;
+                    let (expNeg, e1) =
+                        if (e0 < s.len && strByteAt(s.src, e0) == 45) (true, e0 + 1)
+                        else if (e0 < s.len && strByteAt(s.src, e0) == 43) (false, e0 + 1)
+                        else (false, e0);
+                    let (eEnd, expMag) = scanExpDigitsLoop(s.src, s.len, e1, 0);
+                    if (eEnd == e1) (-1, 0, false)
+                    else {
+                        let signedExp = if (expNeg) 0 - expMag else expMag;
+                        let totalExp = adj2 + signedExp;
+                        (eEnd, totalExp, ex2 && expMag < 10000)
                     }
+                } else (i2, adj2, ex2);
+            if (i3 < 0) {
+                byteFailAt(s, start, "number")
+            } else if (ex3 && exp10 >= -22 && exp10 <= 22) {
+                cellSet(s.pos, i3);
+                if (m2 == intToI64(0)) {
+                    Ok(if (neg) -0.0 else 0.0)
                 } else {
-                    match parseFloat(ptrSliceFromStr(st.src, start, i3 - start)) {
-                        Ok(f) -> {
-                            cellSet(st.pos, i3);
-                            Some(f)
-                        },
-                        Err(_) -> stateFailAt(st, start, "number"),
-                    }
+                    let mf = u53ToFloat(m2);
+                    let mag =
+                        if (exp10 == 0) mf
+                        else if (exp10 > 0) mf * pow10Exact(exp10)
+                        else mf / pow10Exact(0 - exp10);
+                    Ok(if (neg) -mag else mag)
+                }
+            } else {
+                match parseFloat(ptrSliceFromStr(s.src, start, i3 - start)) {
+                    Ok(f) -> {
+                        cellSet(s.pos, i3);
+                        Ok(f)
+                    },
+                    Err(_) -> byteFailAt(s, start, "number"),
                 }
             }
         }
-    })
+    }
 }
 
 def pushUtf8Codepoint(buf: StringBuf, cp: Int): Void =
@@ -2129,9 +3131,6 @@ def readHex4At(src: String, len: Int, idx: Int): Int =
         else (b0 << 12) | (b1 << 8) | (b2 << 4) | b3
     }
 
-// SIMD fast-path scanner for unescaped quoted strings:
-//   returns >= 0 : index of closing '"' (zero escapes!)
-//   returns < 0  : -(idx + 1) when '\', EOF, or control char (< 0x20) is encountered at `idx`
 def scanQuotedScalar(src: String, len: Int, i: Int): Int =
     if (i >= len) -(i + 1)
     else {
@@ -2144,7 +3143,6 @@ def scanQuotedScalar(src: String, len: Int, i: Int): Int =
 def scanQuotedFast(src: String, len: Int, i: Int): Int =
     if (i + 16 > len) scanQuotedScalar(src, len, i)
     else {
-        // Fast-path first 16 bytes (`U8x16`): resolves >95% of JSON/TOML keys & short strings in 1 load!
         let v0: U8x16 = simdLoadStr(src, i);
         let m0 = (v0 ==~ '"') | (v0 ==~ '\\') | (v0 <~ ' ');
         if (reduceBitOr(maskRaw(m0)) != 0) {
@@ -2178,136 +3176,135 @@ def scanQuotedFast(src: String, len: Int, i: Int): Int =
         }
     }
 
-def scanQuotedSlow(st: ParseState, buf: StringBuf, idx: Int): Option String =
-    if (idx >= st.len) {
-        stateFailAt(st, idx, "closing '\"'")
+def scanQuotedSlow(s: ByteCursor, buf: StringBuf, idx: Int): Result String ParseFail =
+    if (idx >= s.len) {
+        byteFailAt(s, idx, "closing '\"'")
     } else {
-        let c = strByteAt(st.src, idx);
+        let c = strByteAt(s.src, idx);
         if (c == 34) {
-            cellSet(st.pos, idx + 1);
-            Some(bufToString(buf))
+            cellSet(s.pos, idx + 1);
+            Ok(bufToString(buf))
         } else if (c == 92) {
-            if (idx + 1 >= st.len) {
-                stateFailAt(st, idx, "escape character")
+            if (idx + 1 >= s.len) {
+                byteFailAt(s, idx, "escape character")
             } else {
-                let esc = strByteAt(st.src, idx + 1);
-                if (esc == 34) { bufPushByte(buf, 34); scanQuotedSlow(st, buf, idx + 2) }
-                else if (esc == 92) { bufPushByte(buf, 92); scanQuotedSlow(st, buf, idx + 2) }
-                else if (esc == 47) { bufPushByte(buf, 47); scanQuotedSlow(st, buf, idx + 2) }
-                else if (esc == 98) { bufPushByte(buf, 8); scanQuotedSlow(st, buf, idx + 2) }
-                else if (esc == 102) { bufPushByte(buf, 12); scanQuotedSlow(st, buf, idx + 2) }
-                else if (esc == 110) { bufPushByte(buf, 10); scanQuotedSlow(st, buf, idx + 2) }
-                else if (esc == 114) { bufPushByte(buf, 13); scanQuotedSlow(st, buf, idx + 2) }
-                else if (esc == 116) { bufPushByte(buf, 9); scanQuotedSlow(st, buf, idx + 2) }
+                let esc = strByteAt(s.src, idx + 1);
+                if (esc == 34) { bufPushByte(buf, 34); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 92) { bufPushByte(buf, 92); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 47) { bufPushByte(buf, 47); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 98) { bufPushByte(buf, 8); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 102) { bufPushByte(buf, 12); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 110) { bufPushByte(buf, 10); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 114) { bufPushByte(buf, 13); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 116) { bufPushByte(buf, 9); scanQuotedSlow(s, buf, idx + 2) }
                 else if (esc == 117) {
-                    let cp = readHex4At(st.src, st.len, idx + 2);
+                    let cp = readHex4At(s.src, s.len, idx + 2);
                     if (cp < 0) {
-                        stateFailAt(st, idx, "4 hex digits after \\u")
-                    } else if (cp >= 55296 && cp <= 56319 && idx + 11 < st.len && strByteAt(st.src, idx + 6) == 92 && strByteAt(st.src, idx + 7) == 117) {
-                        let low = readHex4At(st.src, st.len, idx + 8);
+                        byteFailAt(s, idx, "4 hex digits after \\u")
+                    } else if (cp >= 55296 && cp <= 56319 && idx + 11 < s.len && strByteAt(s.src, idx + 6) == 92 && strByteAt(s.src, idx + 7) == 117) {
+                        let low = readHex4At(s.src, s.len, idx + 8);
                         if (low >= 56320 && low <= 57343) {
                             let full = 65536 + ((cp - 55296) << 10) + (low - 56320);
                             pushUtf8Codepoint(buf, full);
-                            scanQuotedSlow(st, buf, idx + 12)
+                            scanQuotedSlow(s, buf, idx + 12)
                         } else {
                             pushUtf8Codepoint(buf, cp);
-                            scanQuotedSlow(st, buf, idx + 6)
+                            scanQuotedSlow(s, buf, idx + 6)
                         }
                     } else {
                         pushUtf8Codepoint(buf, cp);
-                        scanQuotedSlow(st, buf, idx + 6)
+                        scanQuotedSlow(s, buf, idx + 6)
                     }
                 } else {
-                    stateFailAt(st, idx, "valid escape sequence")
+                    byteFailAt(s, idx, "valid escape sequence")
                 }
             }
         } else if (c < 32) {
-            stateFailAt(st, idx, "valid string character")
+            byteFailAt(s, idx, "valid string character")
         } else {
             bufPushByte(buf, c);
-            scanQuotedSlow(st, buf, idx + 1)
+            scanQuotedSlow(s, buf, idx + 1)
         }
     }
 
-/// Fast double-quoted string parser with RFC 8259 escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
-///
-/// Uses a zero-allocation register loop + zero-copy `strSlice` fast path when no backslash escapes occur.
-pub def quotedString(): Parser String = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    if (start >= st.len || strByteAt(st.src, start) != 34) {
-        stateFail(st, "quoted string")
+/// Fast SIMD double-quoted string scanner with RFC 8259 escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
+pub def quotedString(s: ByteCursor): Result String ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || strByteAt(s.src, start) != 34) {
+        byteFail(s, "quoted string")
     } else {
         let contentStart = start + 1;
-        let fastRes = scanQuotedFast(st.src, st.len, contentStart);
+        let fastRes = scanQuotedFast(s.src, s.len, contentStart);
         if (fastRes >= 0) {
-            cellSet(st.pos, fastRes + 1);
-            Some(ptrSliceFromStr(st.src, contentStart, fastRes - contentStart))
+            cellSet(s.pos, fastRes + 1);
+            Ok(ptrSliceFromStr(s.src, contentStart, fastRes - contentStart))
         } else {
             let stopIdx = (-fastRes) - 1;
-            if (stopIdx >= st.len) {
-                stateFailAt(st, stopIdx, "closing '\"'")
-            } else if (strByteAt(st.src, stopIdx) < 32) {
-                stateFailAt(st, stopIdx, "valid string character")
+            if (stopIdx >= s.len) {
+                byteFailAt(s, stopIdx, "closing '\"'")
+            } else if (strByteAt(s.src, stopIdx) < 32) {
+                byteFailAt(s, stopIdx, "valid string character")
             } else {
                 let buf = bufNew();
                 if (stopIdx > contentStart) {
-                    bufPushStr(buf, ptrSliceFromStr(st.src, contentStart, stopIdx - contentStart))
+                    bufPushStr(buf, ptrSliceFromStr(s.src, contentStart, stopIdx - contentStart))
                 } else ();
-                scanQuotedSlow(st, buf, stopIdx)
+                scanQuotedSlow(s, buf, stopIdx)
             }
         }
     }
-})
+}
 
-def validateQuotedSlowSpan(st: ParseState, contentStart: Int, idx: Int): Option Span =
-    if (idx >= st.len) {
-        stateFailAt(st, idx, "closing '\"'")
+def validateQuotedSlowSpan(s: ByteCursor, fileId: Int, contentStart: Int, idx: Int): Result Span ParseFail =
+    if (idx >= s.len) {
+        byteFailAt(s, idx, "closing '\"'")
     } else {
-        let c = strByteAt(st.src, idx);
+        let c = strByteAt(s.src, idx);
         if (c == 34) {
-            cellSet(st.pos, idx + 1);
-            Some(Span { start: contentStart, end: idx })
+            cellSet(s.pos, idx + 1);
+            Ok(Span { fileId: fileId, start: contentStart, end: idx })
         } else if (c == 92) {
-            if (idx + 1 >= st.len) {
-                stateFailAt(st, idx, "escape character")
+            if (idx + 1 >= s.len) {
+                byteFailAt(s, idx, "escape character")
             } else {
-                let esc = strByteAt(st.src, idx + 1);
+                let esc = strByteAt(s.src, idx + 1);
                 if (esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116) {
-                    validateQuotedSlowSpan(st, contentStart, idx + 2)
+                    validateQuotedSlowSpan(s, fileId, contentStart, idx + 2)
                 } else if (esc == 117) {
-                    let cp = readHex4At(st.src, st.len, idx + 2);
-                    if (cp < 0) stateFailAt(st, idx, "4 hex digits after \\u")
-                    else validateQuotedSlowSpan(st, contentStart, idx + 6)
-                } else stateFailAt(st, idx, "valid escape sequence")
+                    let cp = readHex4At(s.src, s.len, idx + 2);
+                    if (cp < 0) byteFailAt(s, idx, "4 hex digits after \\u")
+                    else validateQuotedSlowSpan(s, fileId, contentStart, idx + 6)
+                } else byteFailAt(s, idx, "valid escape sequence")
             }
         } else if (c < 32) {
-            stateFailAt(st, idx, "valid string character")
-        } else validateQuotedSlowSpan(st, contentStart, idx + 1)
+            byteFailAt(s, idx, "valid string character")
+        } else validateQuotedSlowSpan(s, fileId, contentStart, idx + 1)
     }
 
-/// Zero-copy `Span` variant of `quotedString()`: validates RFC 8259 syntax and returns
-/// the interior byte `Span { start, end }` (between quotes) with zero `String` or `StringBuf` allocation.
-pub def quotedStringSpan(): Parser Span = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    if (start >= st.len || strByteAt(st.src, start) != 34) {
-        stateFail(st, "quoted string")
+/// Zero-copy `Span` variant of `quotedString`: validates RFC 8259 syntax and returns the interior
+/// byte `Span` (between quotes) with zero `String` or `StringBuf` allocation.
+pub def quotedStringSpan(s: ByteCursor): Result Span ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || strByteAt(s.src, start) != 34) {
+        byteFail(s, "quoted string")
     } else {
+        let m = cellGet(s.ctx);
         let contentStart = start + 1;
-        let fastRes = scanQuotedFast(st.src, st.len, contentStart);
+        let fastRes = scanQuotedFast(s.src, s.len, contentStart);
         if (fastRes >= 0) {
-            cellSet(st.pos, fastRes + 1);
-            Some(Span { start: contentStart, end: fastRes })
+            cellSet(s.pos, fastRes + 1);
+            Ok(Span { fileId: m.fileId, start: contentStart, end: fastRes })
         } else {
             let stopIdx = (-fastRes) - 1;
-            if (stopIdx >= st.len) stateFailAt(st, stopIdx, "closing '\"'")
-            else if (strByteAt(st.src, stopIdx) < 32) stateFailAt(st, stopIdx, "valid string character")
-            else validateQuotedSlowSpan(st, contentStart, stopIdx)
+            if (stopIdx >= s.len) byteFailAt(s, stopIdx, "closing '\"'")
+            else if (strByteAt(s.src, stopIdx) < 32) byteFailAt(s, stopIdx, "valid string character")
+            else validateQuotedSlowSpan(s, m.fileId, contentStart, stopIdx)
         }
     }
-})
+}
 
 // ============================================================================
-// SIMD Nibble-LUT ByteSet Scanners & Two-Stage Structural Indexer (`std.simd`)
+// SIMD Nibble-LUT `SimdByteSet` Scanners (`std.simd`)
 // ============================================================================
 
 def scanByteSetWhileScalar(src: String, len: Int, bs: SimdByteSet, i: Int): Int =
@@ -2369,62 +3366,68 @@ def scanByteSetUntilSimd(src: String, len: Int, bs: SimdByteSet, start: Int): In
     }
 
 /// Consume zero or more bytes in `bs` at 32 bytes/iter via hardware SIMD LUTs, returning an O(1) slice.
-pub def takeWhileByteSet(bs: SimdByteSet): Parser String = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanByteSetWhileSimd(st.src, st.len, bs, start);
-    cellSet(st.pos, end);
-    Some(ptrSliceFromStr(st.src, start, end - start))
-})
+pub def takeWhileByteSet(bs: SimdByteSet): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetWhileSimd(s.src, s.len, bs, start);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
+    }
 
 /// Consume one or more bytes in `bs` at 32 bytes/iter via hardware SIMD LUTs, returning an O(1) slice.
-pub def takeWhile1ByteSet(bs: SimdByteSet, expected: String): Parser String = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanByteSetWhileSimd(st.src, st.len, bs, start);
-    if (end == start) stateFail(st, expected)
-    else {
-        cellSet(st.pos, end);
-        Some(ptrSliceFromStr(st.src, start, end - start))
+pub def takeWhile1ByteSet(bs: SimdByteSet, expected: String): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetWhileSimd(s.src, s.len, bs, start);
+        if (end == start) byteFail(s, expected)
+        else {
+            cellSet(s.pos, end);
+            Ok(ptrSliceFromStr(s.src, start, end - start))
+        }
     }
-})
 
 /// Skip zero or more bytes in `bs` at 32 bytes/iter (zero allocation).
-pub def skipWhileByteSet(bs: SimdByteSet): Parser Void = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanByteSetWhileSimd(st.src, st.len, bs, start);
-    if (end != start) cellSet(st.pos, end) else ();
-    Some(())
-})
+pub def skipWhileByteSet(bs: SimdByteSet): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetWhileSimd(s.src, s.len, bs, start);
+        if (end != start) cellSet(s.pos, end) else ();
+        Ok(())
+    }
 
 /// Skip one or more bytes in `bs` at 32 bytes/iter (zero allocation).
-pub def skipWhile1ByteSet(bs: SimdByteSet, expected: String): Parser Void = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanByteSetWhileSimd(st.src, st.len, bs, start);
-    if (end == start) stateFail(st, expected)
-    else {
-        cellSet(st.pos, end);
-        Some(())
+pub def skipWhile1ByteSet(bs: SimdByteSet, expected: String): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetWhileSimd(s.src, s.len, bs, start);
+        if (end == start) byteFail(s, expected)
+        else {
+            cellSet(s.pos, end);
+            Ok(())
+        }
     }
-})
 
 /// Consume bytes until any byte in `bs` (not consumed) or EOF at 32 bytes/iter, returning an O(1) slice.
-pub def takeUntilByteSet(bs: SimdByteSet): Parser String = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanByteSetUntilSimd(st.src, st.len, bs, start);
-    cellSet(st.pos, end);
-    Some(ptrSliceFromStr(st.src, start, end - start))
-})
+pub def takeUntilByteSet(bs: SimdByteSet): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetUntilSimd(s.src, s.len, bs, start);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
+    }
 
 /// Skip bytes until any byte in `bs` (not consumed) or EOF at 32 bytes/iter (zero allocation).
-pub def skipUntilByteSet(bs: SimdByteSet): Parser Void = MkParser((st: ParseState) -> {
-    let start = cellGet(st.pos);
-    let end = scanByteSetUntilSimd(st.src, st.len, bs, start);
-    if (end != start) cellSet(st.pos, end) else ();
-    Some(())
-})
+pub def skipUntilByteSet(bs: SimdByteSet): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetUntilSimd(s.src, s.len, bs, start);
+        if (end != start) cellSet(s.pos, end) else ();
+        Ok(())
+    }
 
 /// Build a precomputed SIMD `takeWhileByteSet` parser matching any byte in `chars`.
-pub def takeWhileChars(chars: String): Parser String = takeWhileByteSet(byteSetFromStr(chars))
+pub def takeWhileChars(chars: String): ByteParser String = takeWhileByteSet(byteSetFromStr(chars))
 
 /// Build a precomputed SIMD `takeWhile1ByteSet` parser matching one or more bytes in `chars`.
-pub def takeWhile1Chars(chars: String, expected: String): Parser String =
+pub def takeWhile1Chars(chars: String, expected: String): ByteParser String =
     takeWhile1ByteSet(byteSetFromStr(chars), expected)

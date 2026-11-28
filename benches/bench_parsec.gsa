@@ -1,23 +1,26 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.buf.{bufNew, bufPushStr, bufToString}
-use std.str.{intToStr, parseInt64, parseFloat}
-use std.char.{isDigitByte}
+use std.str.{intToStr, parseInt64}
+use std.char.{isDigitByte, isIdentStartByte}
 use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
 use std.json.{parse as jsonParse}
-use std.control.{(<$>)}
 use std.bench.{bench, blackBox}
 use std.bits.{trailingZeros, prefixXor}
 use std.simd.{
     U8x32, SimdByteSet, simdLoadStr, simdLoadStrTail, bitmask, (==~), byteSetFromStr, matchByteSet32
 }
 use parsec.{
-    Parser, MkParser, ParseState, mkParser, stateSrc, stateLen, statePos, stateSetPos, stateFail,
-    parse, failP, pair, between, fix,
-    sepBy, sepByVec, chainl1, byteTable,
-    skipByte, skipTag, skipSpaces, lexeme,
-    decInt, decInt64, floatLit, quotedString, quotedStringSpan, takeWhile, takeWhileChars,
-    (<|>), (<*), (*>), (<$)
+    ByteParser, ByteCursor, TokCursor, InfixInfo, ParseFail,
+    byteSrc, byteLen, bytePos, byteSetPos, bytePeek, byteFail,
+    eatChar, eatSymbol, lex, tokenize,
+    parse, parseTokens, fail, map, value, pair, preceded, terminated, between, fix,
+    sepBy, sepByVec, chainl1, prattInfix, byteTable,
+    skipByte, skipTag, skipSpaces, lexeme, skipSymbol,
+    ident, uint, decInt, floatLit, quotedString, quotedStringSpan,
+    takeWhile, takeWhileChars,
+    bumpTok, peekTok, matchTok, delimited, tok,
+    (<|>)
 }
 
 def indexJsonStructuralsWithSet(src: String, structSet: SimdByteSet, outOffsets: MutArray Int): Int = {
@@ -100,46 +103,54 @@ def scanDigits(src: String, n: Int, i: Int): Int =
     if (i < n && isDigitByte(strByteAt(src, i))) scanDigits(src, n, i + 1)
     else i
 
-def jsonNumberP(): Parser Value = {
-    let fP = VFloat <$> floatLit();
-    let iP = VInt <$> decInt64();
-    mkParser((st: ParseState) -> {
-        let src = stateSrc(st);
-        let n = stateLen(st);
-        let start = statePos(st);
-        let i0 = if (start < n && strByteAt(src, start) == 45) start + 1 else start;
-        let i1 = scanDigits(src, n, i0);
-        if (i1 == i0) {
-            stateFail(st, "JSON number")
+def jsonNumber(s: ByteCursor): Result Value ParseFail = {
+    let src = byteSrc(s);
+    let n = byteLen(s);
+    let start = bytePos(s);
+    let i0 = if (start < n && strByteAt(src, start) == 45) start + 1 else start;
+    let i1 = scanDigits(src, n, i0);
+    if (i1 == i0) {
+        byteFail(s, "JSON number")
+    } else {
+        let isFlt = i1 < n && (strByteAt(src, i1) == 46 || strByteAt(src, i1) == 101 || strByteAt(src, i1) == 69);
+        if (isFlt) {
+            let f = floatLit(s)?;
+            Ok(VFloat(f))
         } else {
-            let isFlt = i1 < n && (strByteAt(src, i1) == 46 || strByteAt(src, i1) == 101 || strByteAt(src, i1) == 69);
-            let chosen = if (isFlt) fP else iP;
-            match chosen {
-                MkParser(fn) -> fn(st),
-            }
+            let neg = start < i0;
+            let (end, acc) = scanInt64Fast(src, n, i0, intToI64(0));
+            byteSetPos(s, end);
+            Ok(VInt(if (neg) intToI64(0) - acc else acc))
         }
-    })
+    }
 }
 
-def buildJsonParser(): Parser Value = {
-    let ws = skipSpaces();
+def scanInt64Fast(src: String, len: Int, i: Int, acc: Int64): (Int, Int64) =
+    if (i >= len) (i, acc)
+    else {
+        let b = strByteAt(src, i);
+        if (b >= 48 && b <= 57) scanInt64Fast(src, len, i + 1, acc * intToI64(10) + intToI64(b - 48))
+        else (i, acc)
+    }
+
+def buildJsonParser(): ByteParser Value = {
     let comma = lexeme(skipByte(44));
     let colon = lexeme(skipByte(58));
     let lbrack = lexeme(skipByte(91));
     let rbrack = lexeme(skipByte(93));
     let lbrace = lexeme(skipByte(123));
     let rbrace = lexeme(skipByte(125));
-    let nullP = lexeme(VNull <$ skipTag("null"));
-    let trueP = lexeme(VBool(true) <$ skipTag("true"));
-    let falseP = lexeme(VBool(false) <$ skipTag("false"));
-    let strP = lexeme(VStr <$> quotedString());
-    let numP = lexeme(jsonNumberP());
+    let nullP = lexeme(value(VNull, skipTag("null")));
+    let trueP = lexeme(value(VBool(true), skipTag("true")));
+    let falseP = lexeme(value(VBool(false), skipTag("false")));
+    let strP = lexeme(map(quotedString, (str) -> VStr(str)));
+    let numP = lexeme(jsonNumber);
 
     let valP = fix((selfVal) -> {
-        let arrP = VArr <$> between(lbrack, rbrack, sepBy(selfVal, comma));
-        let kvP = pair(lexeme(quotedString()) <* colon, selfVal);
-        let objP = VObj <$> between(lbrace, rbrace, sepBy(kvP, comma));
-        byteTable(failP("JSON value"), [
+        let arrP = map(between(lbrack, rbrack, sepBy(selfVal, comma)), (xs) -> VArr(xs));
+        let kvP = pair(terminated(lexeme(quotedString), colon), selfVal);
+        let objP = map(between(lbrace, rbrace, sepBy(kvP, comma)), (fs) -> VObj(fs));
+        byteTable(fail("JSON value"), [
             (123, objP),
             (91, arrP),
             (34, strP),
@@ -151,24 +162,55 @@ def buildJsonParser(): Parser Value = {
             (53, numP), (54, numP), (55, numP), (56, numP), (57, numP),
         ])
     });
-    ws *> valP
+    (s: ByteCursor) -> {
+        skipSpaces(s)?;
+        valP(s)
+    }
 }
 
-def buildExprParser(): Parser Int = {
-    let ws = skipSpaces();
-    let lparen = lexeme(skipByte(40));
-    let rparen = lexeme(skipByte(41));
-    let addOp = (((a: Int, b: Int) -> a + b) <$ lexeme(skipByte(43)))
-        <|> (((a: Int, b: Int) -> a - b) <$ lexeme(skipByte(45)));
-    let mulOp = (((a: Int, b: Int) -> a * b) <$ lexeme(skipByte(42)))
-        <|> (((a: Int, b: Int) -> a / b) <$ lexeme(skipByte(47)));
+def buildExprParser(): ByteParser Int = {
+    let lparen = skipSymbol("(");
+    let rparen = skipSymbol(")");
+    let addOp = value((a: Int, b: Int) -> a + b, skipSymbol("+"))
+        <|> value((a: Int, b: Int) -> a - b, skipSymbol("-"));
+    let mulOp = value((a: Int, b: Int) -> a * b, skipSymbol("*"))
+        <|> value((a: Int, b: Int) -> a / b, skipSymbol("/"));
     let exprP = fix((selfExpr) -> {
-        let atom = lexeme(decInt()) <|> between(lparen, rparen, selfExpr);
+        let atom = lexeme(decInt) <|> between(lparen, rparen, selfExpr);
         let term = chainl1(atom, mulOp);
         chainl1(term, addOp)
     });
-    ws *> exprP
+    (s: ByteCursor) -> {
+        skipSpaces(s)?;
+        exprP(s)
+    }
 }
+
+def parsePrattAtom(s: ByteCursor): Result Int ParseFail =
+    if (bytePeek(s) == 40) {
+        eatSymbol(s, "(")?;
+        let v = parsePrattExpr(s)?;
+        eatSymbol(s, ")")?;
+        Ok(v)
+    } else lex(s, decInt)
+
+def parsePrattOp(s: ByteCursor): Result (InfixInfo Int) ParseFail = {
+    let b = bytePeek(s);
+    if (b == 43) { eatSymbol(s, "+")?; Ok(InfixInfo { op: 43, prec: 1, rightAssoc: false }) }
+    else if (b == 45) { eatSymbol(s, "-")?; Ok(InfixInfo { op: 45, prec: 1, rightAssoc: false }) }
+    else if (b == 42) { eatSymbol(s, "*")?; Ok(InfixInfo { op: 42, prec: 2, rightAssoc: false }) }
+    else if (b == 47) { eatSymbol(s, "/")?; Ok(InfixInfo { op: 47, prec: 2, rightAssoc: false }) }
+    else byteFail(s, "operator")
+}
+
+def evalPrattOp(a: Int, op: Int, b: Int): Int =
+    if (op == 43) a + b
+    else if (op == 45) a - b
+    else if (op == 42) a * b
+    else a / b
+
+def parsePrattExpr(s: ByteCursor): Result Int ParseFail =
+    prattInfix(parsePrattAtom, parsePrattOp, evalPrattOp)(s)
 
 def makeJsonPayload(n: Int): String = {
     let buf = bufNew();
@@ -229,10 +271,10 @@ def makeFloatArray(n: Int): String = {
 def main(): Void = {
     let strArr = makeStrArray(1000);
     let fltArr = makeFloatArray(1000);
-    let pArrList = between(skipByte(91), skipByte(93), sepBy(quotedString(), skipByte(44)));
-    let pArrVec = between(skipByte(91), skipByte(93), sepByVec(quotedString(), skipByte(44)));
-    let pArrSpanVec = between(skipByte(91), skipByte(93), sepByVec(quotedStringSpan(), skipByte(44)));
-    let pFltVec = between(skipByte(91), skipByte(93), sepByVec(floatLit(), skipByte(44)));
+    let pArrList = between(skipByte(91), skipByte(93), sepBy(quotedString, skipByte(44)));
+    let pArrVec = between(skipByte(91), skipByte(93), sepByVec(quotedString, skipByte(44)));
+    let pArrSpanVec = between(skipByte(91), skipByte(93), sepByVec(quotedStringSpan, skipByte(44)));
+    let pFltVec = between(skipByte(91), skipByte(93), sepByVec(floatLit, skipByte(44)));
     let _ = bench("std.json 1000 strs", () -> {
         let _ = blackBox(jsonParse(blackBox(strArr)));
         ()
@@ -283,21 +325,35 @@ def main(): Void = {
     };
     bufPushStr(tokenBuf, "!");
     let tokenStream64k = bufToString(tokenBuf);
-    let scalarTokP = takeWhile((b) -> (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95);
-    let simdTokP = takeWhileChars("abcdefghijklmnopqrstuvwxyz0123456789_");
+    let scalarTokP = (s: ByteCursor) -> {
+        let out = takeWhile((b) -> (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95)(s)?;
+        eatChar(s, '!')?;
+        Ok(out)
+    };
+    let simdScan = takeWhileChars("abcdefghijklmnopqrstuvwxyz0123456789_");
+    let simdTokP = (s: ByteCursor) -> {
+        let out = simdScan(s)?;
+        eatChar(s, '!')?;
+        Ok(out)
+    };
     let _ = bench("parsec scalar takeWhile 64KB", () -> {
-        let _ = blackBox(parse(scalarTokP <* skipByte(33), blackBox(tokenStream64k)));
+        let _ = blackBox(parse(scalarTokP, blackBox(tokenStream64k)));
         ()
     });
     let _ = bench("parsec SIMD takeWhileChars 64KB", () -> {
-        let _ = blackBox(parse(simdTokP <* skipByte(33), blackBox(tokenStream64k)));
+        let _ = blackBox(parse(simdTokP, blackBox(tokenStream64k)));
         ()
     });
 
     let ep = buildExprParser();
+    let prattDocP = (s: ByteCursor) -> { skipSpaces(s)?; parsePrattExpr(s) };
     let exprStr = "1 + 2 * 3 + (4 + 5) * (6 - 2) + 100 / 5 - 7 * 3 + (8 + 9 * 10)";
     let _ = bench("parsec expr (chainl1 + fix)", () -> {
         let _ = blackBox(parse(ep, blackBox(exprStr)));
+        ()
+    });
+    let _ = bench("parsec expr (direct pratt)", () -> {
+        let _ = blackBox(parse(prattDocP, blackBox(exprStr)));
         ()
     });
     ()

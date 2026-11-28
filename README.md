@@ -1,21 +1,23 @@
-# parsec.gsa
+# parsec.gsa (`v0.2.0`)
 
-Zero-dependency, high-performance, Geisha-idiomatic parser combinators for `native`, `wasm32`, `js`, and `ios`.
+Zero-dependency, Geisha-native, compiler-grade parser combinators for `native`, `wasm32`, `js`, and `ios`.
 
 ## Highlights
 
-- **Geisha HKT flavor**: `Parser` implements `Functor`, `Applicative`, and `Monad` from `std.control` (`fmap`, `pure`, `ap`, `<$>`, `<*>`, `>>=`), alongside `<|>`, `<*`, `*>`, `<?>`, and `<$`.
-- **Compact 1D diagnostics**: `ParseError` + `formatParseError` lazily compute line/column numbers only on top-level failure, emitting Geisha-style 1D diagnostics with `cut` commitment and furthest-error tracking:
-  ```text
-  test.dsl:1:9: error[parse]: expected integer, found 'o'
-    line 1: let x = oops
-  ```
-- **Extreme performance**:
-  - Compact 2-cell mutable `ParseState` cursor; zero heap allocations on failure paths and unboxed `Option` / `Span` register returns.
-  - Hardware SIMD fast paths (`std.simd` 16B/32B `U8x16` / `U8x32` across ARM64 NEON, x86-64 SSE4.2+/AVX2, and Wasm SIMD128) for `quotedString` / `quotedStringSpan`, `ident` / `identSpan`, `skipSpaces` / `skipHorizontalSpaces`, `takeUntilByte` / `skipUntilByte`, and arbitrary 256-byte `SimdByteSet` LUT scanners (`takeWhileByteSet`, `takeWhileChars`, `takeUntilByteSet`).
-  - Clinger IEEE-754 exact register fast path for `floatLit()` (`mant <= 2^53 - 1`, `|exp10| <= 22`, zero substring allocation) and self-TCO register loops for all repetition (`manyVec`, `sepByVec`, `skipMany`, `foldMany`, `chainl1`, `chainr1`) and integer scanners (`uint`, `decInt`, `decInt64`, `hexInt`).
-  - O(1) `ptrSliceFromStr` slicing, zero-rebox forwarding in wrapper combinators (`lexeme`, `between`, `<*`, `<|>`, `label`, `cut`, `peek`), and O(1) 128-entry `byteTable` first-byte dispatch.
-- **Escape hatch**: `mkParser` and `state*` cursor accessors let hand-tuned leaf scanners compose seamlessly with algebraic combinators.
+- **Geisha-native direct-style `?` unified with combinators**:
+  - `pub type Parser s a = s -> Result a ParseFail` — a transparent function alias over register-unboxed `Result a ParseFail` (`{ i32, a, i32 }`, zero heap allocations on both `Ok` and `Err`).
+  - Write grammar rules as plain Geisha `def` functions using native `?` and ordinary mutual recursion — zero Haskell-style currying operators (`<$>`/`<*>`/`*>`/`<*`/`>>=`) or `MkParser` wrappers — while composing seamlessly with `<|>`, `sepByVec`, `sepEndByVec`, `between`, `delimited`, `opt`, `manyVec`, `pratt`, and `recover`.
+- **Dual-cursor `Cursor s snap | s -> snap` (`ByteCursor` + `TokCursor t`)**:
+  - One combinator set works identically over raw UTF-8/byte buffers (`ByteCursor`) and pre-lexed token arrays (`TokCursor t` via `tokenize` / `tokenizeWith`).
+  - Built-in newline-sensitive disambiguation (`hadNewline` / `sameLine` for `f(x)\n(y)`) and snapshot-safe `pushToken` splitting (e.g. splitting `>>` / `>>>` into `>` when closing nested generic types `Map<String, Vec<Option<Int>>>`, including atomic rollback on `backtrack` / `<|>`).
+- **Dynamic Pratt precedence engine**:
+  - `pratt` / `prattInfix` / `prattPrec` handle prefix unary ops (`-x`, `!x`), newline-aware postfix chains (`f(args)`, `.field`, `?`), and runtime-queried `1..N` precedence + left/right associativity for custom symbolic operators in a single register tail loop.
+- **Compiler-grade 1D Geisha diagnostics & multi-error `recover`**:
+  - `formatParseError` / `formatParseErrors` emit Geisha's 1D diagnostic format (`file:line:col: error[parse]: ...` + `near:` + `line N:` + `hint:`).
+  - `recover(p, syncUntil, fallback)` + `parseTokensRecovering` / `parseRecovering` synchronize to `;` or declaration boundaries to return both a partial AST and all syntax errors in one pass.
+- **Hardware SIMD & Clinger IEEE-754 fast paths**:
+  - `std.simd` 16B/32B `U8x16`/`U8x32` fast paths for `quotedString` / `quotedStringSpan`, `ident` / `identSpan`, `skipSpaces`, `skipTrivia` (whitespace + `//` comments), `takeUntilByte`, and 256-byte `SimdByteSet` LUT scanners (`takeWhileByteSet`, `takeWhileChars`, `takeUntilByteSet`).
+  - Clinger IEEE-754 exact register fast path for `floatLit` (`mant <= 2^53 - 1`, `|exp10| <= 22`, zero substring allocation).
 
 ## Installation
 
@@ -23,52 +25,64 @@ Add `parsec` to your `geisha.toml`:
 
 ```toml
 [deps]
-parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.1.0" }
+parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.2.0" }
 ```
 
-## Quick Example
+## Quick Example (Direct-Style `?` + `pratt` + `recover`)
 
 ```geisha
-use std.result.{Ok, Err}
-use std.control.{(<$>), (<*>), (>>=), pure}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
 use parsec.{
-    Parser, parse, formatParseError,
-    between, fix, chainl1, skipByte, skipSpaces, lexeme, decInt,
-    (<|>), (*>), (<$)
+    ByteCursor, ParseFail, InfixInfo,
+    parse, bytePeek, byteFail, eatSymbol, expectSymbol, lex, commit,
+    sepEndByVec, prattInfix, ident, decInt
 }
 
-def exprParser(): Parser Int = {
-    let lp = lexeme(skipByte(40));
-    let rp = lexeme(skipByte(41));
-    let addOp = (((a: Int, b: Int) -> a + b) <$ lexeme(skipByte(43)))
-        <|> (((a: Int, b: Int) -> a - b) <$ lexeme(skipByte(45)));
-    let mulOp = (((a: Int, b: Int) -> a * b) <$ lexeme(skipByte(42)))
-        <|> (((a: Int, b: Int) -> a / b) <$ lexeme(skipByte(47)));
-    let expr = fix((selfExpr) -> {
-        let atom = lexeme(decInt()) <|> between(lp, rp, selfExpr);
-        let term = chainl1(atom, mulOp);
-        chainl1(term, addOp)
-    });
-    skipSpaces() *> expr
+def parseAtom(s: ByteCursor): Result Int ParseFail =
+    if (bytePeek(s) == 40) {
+        eatSymbol(s, "(")?;
+        let v = parseExpr(s)?;
+        expectSymbol(s, ")", "close `(` with `)`")?;
+        Ok(v)
+    } else lex(s, decInt)
+
+def parseOp(s: ByteCursor): Result (InfixInfo Int) ParseFail = {
+    let b = bytePeek(s);
+    if (b == 43) { eatSymbol(s, "+")?; Ok(InfixInfo { op: 43, prec: 1, rightAssoc: false }) }
+    else if (b == 42) { eatSymbol(s, "*")?; Ok(InfixInfo { op: 42, prec: 2, rightAssoc: false }) }
+    else byteFail(s, "operator")
+}
+
+def parseExpr(s: ByteCursor): Result Int ParseFail =
+    prattInfix(parseAtom, parseOp, (a, op, b) -> if (op == 43) a + b else a * b)(s)
+
+def parseLet(s: ByteCursor): Result (String, Int) ParseFail = {
+    eatSymbol(s, "let")?;
+    commit(s);
+    let name = lex(s, ident)?;
+    expectSymbol(s, "=", "write `let name = <expr>`")?;
+    let val = parseExpr(s)?;
+    Ok((name, val))
 }
 ```
 
 ## Benchmarks (`geisha bench`, Apple Silicon)
 
-| Benchmark | `std.json` (hand-written) | `parsec` (combinators) |
+| Benchmark | `std.json` (hand-written) | `parsec v0.2` |
 | --- | ---: | ---: |
-| 1,000-string JSON array (`sepBy` List) | 28.3 µs | **15.1 µs (1.9× faster)** |
-| 1,000-string JSON array (`sepByVec` Vec) | 28.3 µs | **12.8 µs (2.2× faster)** |
-| 1,000-string JSON array (`quotedStringSpan` Vec) | 28.3 µs | **9.8 µs (2.9× faster, >1.0 GB/s)** |
-| 1,000-float JSON array (`sepByVec(floatLit)`) | 57.1 µs | **12.3 µs (4.6× faster)** |
-| 17.8 KB nested JSON (200 objects) | 68.6 µs (~259 MB/s) | **58.6 µs (~304 MB/s)** |
-| Arithmetic expression (`chainl1` + `fix`) | — | **423 ns (2.37M ops/s)** |
+| 1,000-string JSON array (`sepByVec(quotedString, ...)`) | 126.4 µs | **21.7 µs (5.8× faster)** |
+| 1,000-string JSON array (`sepByVec(quotedStringSpan, ...)`) | 126.4 µs | **13.2 µs (9.6× faster)** |
+| 1,000-float JSON array (`sepByVec(floatLit, ...)`) | 63.0 µs | **12.8 µs (4.9× faster)** |
+| 17.8 KB nested JSON (200 objects, full DOM) | 67.1 µs (~265 MB/s) | **57.7 µs (~309 MB/s, min 55.8 µs)** |
+| 64 KB identifier stream (`takeWhileChars` SIMD LUT) | — | **5.13 µs (~12.8 GB/s)** |
+| Arithmetic expression (`prattInfix` + direct `?`) | — | **445 ns (2.25M ops/s)** |
 
-## Development
+## Verification
 
 ```sh
-geisha check
-geisha doc parsec
-geisha test
-geisha bench
+MACOSX_DEPLOYMENT_TARGET=14.0 geisha check
+MACOSX_DEPLOYMENT_TARGET=14.0 geisha doc parsec
+MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
+MACOSX_DEPLOYMENT_TARGET=14.0 geisha bench
 ```

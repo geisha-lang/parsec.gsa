@@ -90,10 +90,10 @@ jobs:
           geisha test
           cat > /tmp/parsec_wasm_smoke.gsa << 'EOF'
           use std.result.{Ok, Err}
-          use parsec.{parse, decInt, skipByte, lexeme, chainl1, (<$)}
+          use parsec.{parse, decInt, skipSymbol, lexeme, value, chainl1}
           pub extern "eval_sum" def eval_sum(): Int = {
-              let addOp = ((a: Int, b: Int) -> a + b) <$ lexeme(skipByte(43));
-              let p = chainl1(lexeme(decInt()), addOp);
+              let addOp = value((a: Int, b: Int) -> a + b, skipSymbol("+"));
+              let p = chainl1(lexeme(decInt), addOp);
               match parse(p, "10 + 20 + 12") {
                   Ok(v) -> v,
                   Err(_) -> -1,
