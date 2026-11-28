@@ -1603,5 +1603,98 @@ def runContractBoundaryChecks(): Void = {
             Err(_) -> "err",
         }
     );
+
+    // Large (100 KiB) --dev stack-safety & linearity regressions (no tail-frame overflow at -O0)
+    runLargeDevRegressionChecks();
+    ()
+}
+
+def repeatByteStr(b: Int, n: Int): String = {
+    let buf = bufNew();
+    let k = cellNew(0);
+    while (cellGet(k) < n) {
+        bufPushByte(buf, b);
+        cellSet(k, cellGet(k) + 1)
+    };
+    bufToString(buf)
+}
+
+def runLargeDevRegressionChecks(): Void = {
+    let a100k = repeatByteStr(97, 102400);
+    assertEqStr(
+        "large_dev_takeWhile_100k",
+        "102400",
+        match parse(takeWhile((b: Int) -> b == 97), a100k) {
+            Ok(v) -> intToStr(strLen(v)),
+            Err(_) -> "err",
+        }
+    );
+
+    let ws100k = repeatByteStr(32, 102400) + "ok";
+    assertEqStr(
+        "large_dev_skipSpaces_100k",
+        "ok",
+        match parse(preceded(skipSpaces, tag("ok")), ws100k) {
+            Ok(v) -> v,
+            Err(_) -> "err",
+        }
+    );
+
+    // 2000 lines * 51 bytes = 102000 bytes before error at line 2001, col 1
+    let line51 = repeatByteStr(120, 50) + "\n";
+    let linesBuf = bufNew();
+    let ln = cellNew(0);
+    while (cellGet(ln) < 2000) {
+        bufPushStr(linesBuf, line51);
+        cellSet(ln, cellGet(ln) + 1)
+    };
+    bufPushByte(linesBuf, 33);
+    let errDoc100k = bufToString(linesBuf);
+    assertEqStr(
+        "large_dev_finishErrorFor_100k",
+        "2001:1:102000:'z'",
+        match parseNamed(preceded(takeWhile((b: Int) -> b == 10 || b == 120), char('z')), "large.txt", errDoc100k) {
+            Ok(_) -> "ok",
+            Err(e) -> intToStr(e.line) + ":" + intToStr(e.col) + ":" + intToStr(e.offset) + ":" + e.expected,
+        }
+    );
+
+    let halfA = repeatByteStr(97, 50000);
+    let halfB = repeatByteStr(98, 50000);
+    let q100k = "\"" + halfA + "\\n" + halfB + "\"";
+    assertEqStr(
+        "large_dev_quotedString_100k",
+        "100001",
+        match parse(quotedString, q100k) {
+            Ok(v) -> intToStr(strLen(v)),
+            Err(_) -> "err",
+        }
+    );
+    assertEqStr(
+        "large_dev_quotedStringSpan_100k",
+        "1:100003",
+        match parse(quotedStringSpan, q100k) {
+            Ok(sp) -> intToStr(sp.start) + ":" + intToStr(sp.end),
+            Err(_) -> "err",
+        }
+    );
+
+    let a50k = repeatByteStr(97, 50000);
+    assertEqStr(
+        "large_dev_count_50k",
+        "50000",
+        match parse(count(50000, char('a')), a50k) {
+            Ok(xs) -> intToStr(listLen(xs)),
+            Err(_) -> "err",
+        }
+    );
+    assertEqStr(
+        "large_dev_countVec_50k",
+        "50000",
+        match parse(countVec(50000, char('a')), a50k) {
+            Ok(v) -> intToStr(vecLen(v)),
+            Err(_) -> "err",
+        }
+    );
     ()
 }
