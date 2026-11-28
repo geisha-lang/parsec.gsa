@@ -594,6 +594,60 @@ def renderDeclSummary(d: MiniDecl): String = match d {
     DeclError(_) -> "<error>",
 }
 
+def prattGateTerm(s: ByteCursor): Result Int ParseFail = {
+    let _ = char('a')(s)?;
+    Ok(1)
+}
+
+def prattGateRhsCutTerm(s: ByteCursor): Result Int ParseFail =
+    if (bytePeek(s) == 98) {
+        eatChar(s, 'b')?;
+        commit(s);
+        Ok(2)
+    } else prattGateTerm(s)
+
+def prattGateCutPlus(s: ByteCursor): Result (InfixInfo Int) ParseFail = {
+    let _ = char('+')(s)?;
+    commit(s);
+    Ok(InfixInfo { op: 0, prec: 1, rightAssoc: false })
+}
+
+def prattGatePlainPlus(s: ByteCursor): Result (InfixInfo Int) ParseFail = {
+    let _ = char('+')(s)?;
+    Ok(InfixInfo { op: 0, prec: 1, rightAssoc: false })
+}
+
+def prattGateMixOps(s: ByteCursor): Result (InfixInfo Int) ParseFail =
+    if (bytePeek(s) == 42) {
+        eatChar(s, '*')?;
+        commit(s);
+        Ok(InfixInfo { op: 1, prec: 2, rightAssoc: false })
+    } else prattGatePlainPlus(s)
+
+def prattGatePostStep(s: ByteCursor, x: Int): Result (Option Int) ParseFail =
+    if (bytePeek(s) == 126) {
+        eatChar(s, '~')?;
+        commit(s);
+        Ok(Some(x + 1))
+    } else Ok(None)
+
+def prattGateCombine(l: Int, _: Int, r: Int): Int = l + r
+
+def prattGateInfixCut(s: ByteCursor): Result Int ParseFail =
+    prattInfix(prattGateTerm, prattGateCutPlus, prattGateCombine)(s)
+
+def prattGateInfixPlain(s: ByteCursor): Result Int ParseFail =
+    prattInfix(prattGateTerm, prattGatePlainPlus, prattGateCombine)(s)
+
+def prattGateInfixRhsCut(s: ByteCursor): Result Int ParseFail =
+    prattInfix(prattGateRhsCutTerm, prattGatePlainPlus, prattGateCombine)(s)
+
+def prattGateInfixMixPrec(s: ByteCursor): Result Int ParseFail =
+    prattInfix(prattGateTerm, prattGateMixOps, prattGateCombine)(s)
+
+def prattGateFullPost(s: ByteCursor): Result Int ParseFail =
+    pratt(prattGateTerm, prattGatePostStep, prattGatePlainPlus, prattGateCombine)(s)
+
 def main(): Void = {
     // 1. Geisha-native direct-style `?` rules + combinators + ordinary `def` mutual recursion
     let bindingsP = (s: ByteCursor) -> {
@@ -1472,6 +1526,19 @@ def main(): Void = {
     assertEqStr("cut_flow_sepEndByUntil", "rejected:2:'a'", runSepCutFlow(value(1, sepEndByUntil(plainItem, cutComma, char(']')))));
     assertEqStr("cut_flow_chainl1", "rejected:2:'a'", runSepCutFlow(chainl1(plainItem, value((l: Int, r: Int) -> l + r, cutComma))));
     assertEqStr("cut_flow_chainr1", "rejected:2:'a'", runSepCutFlow(chainr1(plainItem, value((l: Int, r: Int) -> l + r, cutComma))));
+
+    //     7. `pratt` / `prattInfix` preserve explicit `commit`/`cut` from infix operators, RHS terms, and LHS/RHS postfix steps
+    let runPrattCut = (p: ByteParser Int, src: String) -> match parseNamed(terminated(p, char('!')) <|> value(9, tag(src)), "test", src) {
+        Ok(v) -> "accepted:" + intToStr(v),
+        Err(e) -> "rejected:" + intToStr(e.offset) + ":" + e.expected,
+    };
+    assertEqStr("pratt_infix_op_cut", "rejected:3:'!'", runPrattCut(prattGateInfixCut, "a+a?"));
+    assertEqStr("pratt_infix_plain_nocut", "accepted:9", runPrattCut(prattGateInfixPlain, "a+a?"));
+    assertEqStr("pratt_infix_rhs_cut", "rejected:3:'!'", runPrattCut(prattGateInfixRhsCut, "a+b?"));
+    assertEqStr("pratt_infix_higher_prec_cut", "rejected:5:'!'", runPrattCut(prattGateInfixMixPrec, "a+a*a?"));
+    assertEqStr("pratt_infix_lower_prec_after_cut", "rejected:5:'!'", runPrattCut(prattGateInfixMixPrec, "a*a+a?"));
+    assertEqStr("pratt_full_lhs_postfix_cut", "rejected:2:'!'", runPrattCut(prattGateFullPost, "a~?"));
+    assertEqStr("pratt_full_rhs_postfix_cut", "rejected:4:'!'", runPrattCut(prattGateFullPost, "a+a~?"));
 
     printLn("parsec v0.3 spec: all assertions passed!")
 }

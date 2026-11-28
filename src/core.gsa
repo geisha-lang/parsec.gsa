@@ -2320,18 +2320,44 @@ def prattInfixLoop(
             if (info.prec < minPrec) {
                 curRestore(s, snap);
                 restoreSavedCtxClean(ctxCell, savedCtx);
+                ctxSetCommitted(ctxCell, savedCommitted);
                 Ok(lhs)
             } else {
-                resetBranchErr(ctxCell, true);
+                let opCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+                resetBranchErr(ctxCell, false);
                 let nextMin = if (info.rightAssoc) info.prec else info.prec + 1;
                 match prefix(s) {
-                    Err(rhsErr) -> Err(ensureErrRecorded(ctxCell, rhsErr)),
+                    Err(rhsErr) -> {
+                        let recorded = ensureErrRecorded(ctxCell, rhsErr);
+                        ctxSetCommitted(ctxCell, true);
+                        Err(recorded)
+                    },
                     Ok(rhs0) -> {
-                        let rhsPost = prattPostfixLoop(s, postfixStep, ctxCell, true, rhs0)?;
-                        let rhs = prattInfixLoop(s, nextMin, prefix, postfixStep, infixOp, combine, ctxCell, true, rhsPost)?;
-                        resetBranchErr(ctxCell, savedCommitted);
-                        let nextLhs = combine(lhs, info.op, rhs);
-                        prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, savedCommitted, nextLhs)
+                        let rhs0Committed = opCommitted || ctxIsCommitted(ctxCell);
+                        resetBranchErr(ctxCell, rhs0Committed);
+                        match prattPostfixLoop(s, postfixStep, ctxCell, rhs0Committed, rhs0) {
+                            Err(postErr) -> {
+                                let recorded = ensureErrRecorded(ctxCell, postErr);
+                                ctxSetCommitted(ctxCell, true);
+                                Err(recorded)
+                            },
+                            Ok(rhsPost) -> {
+                                let rhsPostCommitted = rhs0Committed || ctxIsCommitted(ctxCell);
+                                match prattInfixLoop(s, nextMin, prefix, postfixStep, infixOp, combine, ctxCell, rhsPostCommitted, rhsPost) {
+                                    Err(rhsInfixErr) -> {
+                                        let recorded = ensureErrRecorded(ctxCell, rhsInfixErr);
+                                        ctxSetCommitted(ctxCell, true);
+                                        Err(recorded)
+                                    },
+                                    Ok(rhs) -> {
+                                        let nextCommitted = rhsPostCommitted || ctxIsCommitted(ctxCell);
+                                        resetBranchErr(ctxCell, nextCommitted);
+                                        let nextLhs = combine(lhs, info.op, rhs);
+                                        prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, nextCommitted, nextLhs)
+                                    },
+                                }
+                            },
+                        }
                     },
                 }
             }
@@ -2351,9 +2377,10 @@ def prattRun(
     match prefix(s) {
         Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
         Ok(lhs0) -> {
-            let savedCommitted = ctxIsCommitted(ctxCell);
-            let lhs = prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, lhs0)?;
-            prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, savedCommitted, lhs)
+            let lhs0Committed = ctxIsCommitted(ctxCell);
+            let lhs = prattPostfixLoop(s, postfixStep, ctxCell, lhs0Committed, lhs0)?;
+            let lhsCommitted = lhs0Committed || ctxIsCommitted(ctxCell);
+            prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, lhsCommitted, lhs)
         },
     }
 }
