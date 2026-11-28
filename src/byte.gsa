@@ -1,0 +1,1471 @@
+/// Byte-stream cursor, Clinger IEEE-754 float scanner, and `std.simd` scanners (`parsec.byte`).
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecLen, vecGet, vecGetOr}
+use std.buf.{StringBuf, bufNew, bufPushByte, bufPushStr, bufToString}
+use std.str.{intToStr, parseFloat}
+use std.char.{isDigitByte, isIdentStartByte, isIdentContByte}
+use std.bits.trailingZeros
+use std.simd.{
+    U8x16, U8x32, splat, simdLoadStr,
+    maskRaw, reduceBitOr, any, firstTrue,
+    (==~), (<~),
+    SimdByteSet, byteSetFromStr, byteSetContains, matchByteSet16, matchByteSet32
+}
+use parsec.core.{
+    Span, ParseFail, ParseError, CursorCtx, Cursor, Parser, TokEntry,
+    newCursorCtx, ctxSetNl, ctxFailAt,
+    describeFoundByte, extractNearByte, finishErrorFor, drainDiags
+}
+
+/// Mutable byte-level cursor over a UTF-8 / ASCII `String` (32B unboxed, 2 nursery cells).
+pub data ByteCursor {
+    ByteCursor {
+        src: String,
+        len: Int,
+        pos: Cell Int,
+        ctx: Cell CursorCtx,
+    },
+}
+
+/// Parser operating directly on a `ByteCursor`.
+pub type ByteParser a = Parser ByteCursor a
+
+pub instance Cursor ByteCursor (Int, Bool) {
+    def curSave(s: ByteCursor): (Int, Bool) = {
+        let m = cellGet(s.ctx);
+        (cellGet(s.pos), m.nl)
+    }
+    def curRestore(s: ByteCursor, snap: (Int, Bool)): Void = {
+        let (p, nlFlag) = snap;
+        cellSet(s.pos, p);
+        ctxSetNl(s.ctx, nlFlag)
+    }
+    def curMoved(s: ByteCursor, snap: (Int, Bool)): Bool = {
+        let (p, _) = snap;
+        cellGet(s.pos) != p
+    }
+    def curOffset(s: ByteCursor): Int = cellGet(s.pos)
+    def curLastEnd(s: ByteCursor): Int = cellGet(s.pos)
+    def curHadNewline(s: ByteCursor): Bool = {
+        let m = cellGet(s.ctx);
+        m.nl
+    }
+    def curAtEnd(s: ByteCursor): Bool = cellGet(s.pos) >= s.len
+    def curAdvanceOne(s: ByteCursor): Void = {
+        let i = cellGet(s.pos);
+        if (i < s.len) cellSet(s.pos, i + 1) else ()
+    }
+    def curCtx(s: ByteCursor): Cell CursorCtx = s.ctx
+    def curDescribeAt(s: ByteCursor, offset: Int): (Int, String, String, String) = {
+        let endOff = if (offset < s.len) offset + 1 else s.len;
+        let found = describeFoundByte(s.src, s.len, offset);
+        let near = extractNearByte(s.src, s.len, offset);
+        (endOff, s.src, found, near)
+    }
+}
+
+/// Construct a fresh `ByteCursor` with explicit `source` name and `fileId`.
+pub def newByteCursor(src: String, source: String, fileId: Int): ByteCursor = ByteCursor {
+    src: src,
+    len: strLen(src),
+    pos: cellNew(0),
+    ctx: newCursorCtx(source, fileId),
+}
+
+pub def parseNamed(p: ByteParser a, source: String, src: String): Result a ParseError = {
+    let s = newByteCursor(src, source, 0);
+    match p(s) {
+        Ok(v) -> {
+            if (cellGet(s.pos) == s.len) Ok(v)
+            else {
+                let _: Result Void ParseFail = ctxFailAt(s.ctx, cellGet(s.pos), "end of input", "");
+                Err(finishErrorFor(s))
+            }
+        },
+        Err(_) -> Err(finishErrorFor(s)),
+    }
+}
+
+/// Run `p` on `src`, requiring full consumption of input.
+pub def parse(p: ByteParser a, src: String): Result a ParseError =
+    parseNamed(p, "<input>", src)
+
+/// Run `p` on a prefix of `src`, returning `(value, nextOffset)` without requiring EOF.
+pub def parsePartial(p: ByteParser a, src: String): Result (a, Int) ParseError = {
+    let s = newByteCursor(src, "<input>", 0);
+    match p(s) {
+        Ok(v) -> Ok((v, cellGet(s.pos))),
+        Err(_) -> Err(finishErrorFor(s)),
+    }
+}
+
+/// Run `p` on `src` collecting all recovered errors alongside any partial AST (`Some(v)`).
+pub def parseRecovering(p: ByteParser a, source: String, src: String): (Option a, Vec ParseError) = {
+    let s = newByteCursor(src, source, 0);
+    match p(s) {
+        Ok(v) -> {
+            let errs = drainDiags(s);
+            if (cellGet(s.pos) != s.len) {
+                let _: Result Void ParseFail = ctxFailAt(s.ctx, cellGet(s.pos), "end of input", "");
+                vecPush(errs, finishErrorFor(s))
+            } else ();
+            (Some(v), errs)
+        },
+        Err(_) -> {
+            let errs = drainDiags(s);
+            vecPush(errs, finishErrorFor(s));
+            (None, errs)
+        },
+    }
+}
+
+// ============================================================================
+// Low-Level `ByteCursor` Accessors & Direct-Style Step Helpers
+// ============================================================================
+
+/// Underlying input string of `s`.
+pub def byteSrc(s: ByteCursor): String = s.src
+
+/// Total byte length of `s`.
+pub def byteLen(s: ByteCursor): Int = s.len
+
+/// Current byte offset of `s`.
+pub def bytePos(s: ByteCursor): Int = cellGet(s.pos)
+
+/// Set the byte offset of `s` directly.
+pub def byteSetPos(s: ByteCursor, nextPos: Int): Void = cellSet(s.pos, nextPos)
+
+/// Peek the next byte (`0..255`), or `-1` at EOF.
+pub def bytePeek(s: ByteCursor): Int = {
+    let i = cellGet(s.pos);
+    if (i >= s.len) -1 else strByteAt(s.src, i)
+}
+
+/// Consume and return the next byte (`0..255`), or `-1` at EOF.
+pub def byteBump(s: ByteCursor): Int = {
+    let i = cellGet(s.pos);
+    if (i >= s.len) -1
+    else {
+        cellSet(s.pos, i + 1);
+        strByteAt(s.src, i)
+    }
+}
+
+/// Record a failure at `bytePos(s)` and return `Err(ParseFail(pos))`.
+pub def byteFail(s: ByteCursor, expected: String): Result a ParseFail =
+    ctxFailAt(s.ctx, cellGet(s.pos), expected, "")
+
+/// Record a failure with `hint` at `bytePos(s)` and return `Err(ParseFail(pos))`.
+pub def byteFailHint(s: ByteCursor, expected: String, hint: String): Result a ParseFail =
+    ctxFailAt(s.ctx, cellGet(s.pos), expected, hint)
+
+/// Record a failure at an explicit byte `offset` and return `Err(ParseFail(offset))`.
+pub def byteFailAt(s: ByteCursor, offset: Int, expected: String): Result a ParseFail =
+    ctxFailAt(s.ctx, offset, expected, "")
+
+def byteLabel(b: Int): String =
+    if (b == 10) "'\\n'"
+    else if (b == 13) "'\\r'"
+    else if (b == 9) "'\\t'"
+    else if (b == 39) "\"'\""
+    else if (b >= 32 && b <= 126) {
+        let buf = bufNew();
+        bufPushByte(buf, 39);
+        bufPushByte(buf, b);
+        bufPushByte(buf, 39);
+        bufToString(buf)
+    } else "byte " + intToStr(b)
+
+def matchTagLoop(src: String, start: Int, lit: String, m: Int, k: Int): Bool =
+    if (k >= m) true
+    else if (strByteAt(src, start + k) != strByteAt(lit, k)) false
+    else matchTagLoop(src, start, lit, m, k + 1)
+
+/// Direct-style step: consume exact byte `b` (zero closure allocation).
+pub def eatByte(s: ByteCursor, b: Int, expected: String): Result Void ParseFail = {
+    let i = cellGet(s.pos);
+    if (i < s.len && strByteAt(s.src, i) == b) {
+        cellSet(s.pos, i + 1);
+        Ok(())
+    } else ctxFailAt(s.ctx, i, expected, "")
+}
+
+/// Direct-style step: consume exact byte `b` or fail with `expected` + `hint`.
+pub def expectByte(s: ByteCursor, b: Int, expected: String, hint: String): Result Void ParseFail = {
+    let i = cellGet(s.pos);
+    if (i < s.len && strByteAt(s.src, i) == b) {
+        cellSet(s.pos, i + 1);
+        Ok(())
+    } else ctxFailAt(s.ctx, i, expected, hint)
+}
+
+/// Direct-style step: consume exact `Char` `c` (zero closure allocation).
+pub def eatChar(s: ByteCursor, c: Char): Result Void ParseFail = {
+    let b = charToInt(c);
+    let i = cellGet(s.pos);
+    if (i < s.len && strByteAt(s.src, i) == b) {
+        cellSet(s.pos, i + 1);
+        Ok(())
+    } else ctxFailAt(s.ctx, i, byteLabel(b), "")
+}
+
+/// Direct-style step: consume exact `Char` `c` or fail with `hint`.
+pub def expectChar(s: ByteCursor, c: Char, hint: String): Result Void ParseFail = {
+    let b = charToInt(c);
+    let i = cellGet(s.pos);
+    if (i < s.len && strByteAt(s.src, i) == b) {
+        cellSet(s.pos, i + 1);
+        Ok(())
+    } else ctxFailAt(s.ctx, i, byteLabel(b), hint)
+}
+
+/// Direct-style step: consume exact string `lit` (zero closure allocation).
+pub def eatTag(s: ByteCursor, lit: String): Result Void ParseFail = {
+    let m = strLen(lit);
+    let start = cellGet(s.pos);
+    if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+        cellSet(s.pos, start + m);
+        Ok(())
+    } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", "")
+}
+
+// ============================================================================
+// O(1) First-Byte Dispatch Combinators (`ByteCursor`)
+// ============================================================================
+
+/// Peek the next byte (`0..255`, or `-1` on EOF) and dispatch to a parser without backtracking.
+pub def dispatch(f: Int -> ByteParser a): ByteParser a =
+    (s: ByteCursor) -> {
+        let fp = f(bytePeek(s));
+        fp(s)
+    }
+
+def fillByteTable(tbl: MutArray (ByteParser a), entries: List (Int, ByteParser a)): Void =
+    match entries {
+        Nil -> (),
+        Cons(entry, rest) -> {
+            let (b, fp) = entry;
+            if (b >= 0 && b < 128) arraySet(tbl, b, fp) else ();
+            fillByteTable(tbl, rest)
+        },
+    }
+
+/// Precomputed O(1) ASCII jump table (128 entries) dispatching on the next byte without consuming it.
+pub def byteTable(defaultP: ByteParser a, entries: List (Int, ByteParser a)): ByteParser a = {
+    let tbl = arrayNew(128, defaultP);
+    fillByteTable(tbl, entries);
+    let frozen = arrayFreeze(tbl);
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (b >= 0 && b < 128) {
+                let fp = immArrayGet(frozen, b);
+                fp(s)
+            } else defaultP(s)
+        } else defaultP(s)
+    }
+}
+
+// ============================================================================
+// High-Speed Register-Loop, Clinger & SIMD Scanners (`ByteCursor`)
+// ============================================================================
+
+/// Succeed iff `ByteCursor` is at the end of input (works as `eof(s)?` or combinator `eof`).
+pub def eof(s: ByteCursor): Result Void ParseFail =
+    if (cellGet(s.pos) >= s.len) Ok(())
+    else byteFail(s, "end of input")
+
+/// Return the current byte offset without consuming input.
+pub def position(s: ByteCursor): Result Int ParseFail =
+    Ok(cellGet(s.pos))
+
+/// Peek the next byte (`0..255`, or `-1` at EOF) without consuming input.
+pub def peekByte(s: ByteCursor): Result Int ParseFail =
+    Ok(bytePeek(s))
+
+/// Consume and return any single byte (`0..255`).
+pub def anyByte(s: ByteCursor): Result Int ParseFail = {
+    let i = cellGet(s.pos);
+    if (i >= s.len) byteFail(s, "any byte")
+    else {
+        cellSet(s.pos, i + 1);
+        Ok(strByteAt(s.src, i))
+    }
+}
+
+/// Consume and return any single ASCII/byte `Char`.
+pub def anyChar(s: ByteCursor): Result Char ParseFail = {
+    let i = cellGet(s.pos);
+    if (i >= s.len) byteFail(s, "any character")
+    else {
+        cellSet(s.pos, i + 1);
+        Ok(intToChar(strByteAt(s.src, i)))
+    }
+}
+
+/// Match an exact byte `b` (precomputes label once at combinator construction).
+pub def byte(b: Int): ByteParser Int = {
+    let lbl = byteLabel(b);
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len && strByteAt(s.src, i) == b) {
+            cellSet(s.pos, i + 1);
+            Ok(b)
+        } else byteFail(s, lbl)
+    }
+}
+
+/// Match and discard an exact byte `b` (zero allocation at parse time).
+pub def skipByte(b: Int): ByteParser Void = {
+    let lbl = byteLabel(b);
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len && strByteAt(s.src, i) == b) {
+            cellSet(s.pos, i + 1);
+            Ok(())
+        } else byteFail(s, lbl)
+    }
+}
+
+/// Match an exact `Char` `c` (zero allocation at parse time).
+pub def char(c: Char): ByteParser Char = {
+    let b = charToInt(c);
+    let lbl = byteLabel(b);
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len && strByteAt(s.src, i) == b) {
+            cellSet(s.pos, i + 1);
+            Ok(c)
+        } else byteFail(s, lbl)
+    }
+}
+
+/// Match and discard an exact `Char` `c` (zero allocation at parse time).
+pub def skipChar(c: Char): ByteParser Void = skipByte(charToInt(c))
+
+/// Match a single byte satisfying `pred`.
+pub def satisfyByte(pred: Int -> Bool, expected: String): ByteParser Int =
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (pred(b)) {
+                cellSet(s.pos, i + 1);
+                Ok(b)
+            } else byteFail(s, expected)
+        } else byteFail(s, expected)
+    }
+
+/// Match a single `Char` satisfying `pred`.
+pub def satisfy(pred: Char -> Bool, expected: String): ByteParser Char =
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let c = intToChar(strByteAt(s.src, i));
+            if (pred(c)) {
+                cellSet(s.pos, i + 1);
+                Ok(c)
+            } else byteFail(s, expected)
+        } else byteFail(s, expected)
+    }
+
+/// Match a single byte in the inclusive range `[lo, hi]`.
+pub def byteRange(lo: Int, hi: Int, expected: String): ByteParser Int =
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (b >= lo && b <= hi) {
+                cellSet(s.pos, i + 1);
+                Ok(b)
+            } else byteFail(s, expected)
+        } else byteFail(s, expected)
+    }
+
+def buildByteSet(chars: String, n: Int, k: Int, tbl: MutArray Bool): Void =
+    if (k >= n) ()
+    else {
+        let b = strByteAt(chars, k);
+        if (b >= 0 && b < 256) arraySet(tbl, b, true) else ();
+        buildByteSet(chars, n, k + 1, tbl)
+    }
+
+/// Match any byte present in `chars` using a precomputed 256-entry O(1) lookup table.
+pub def oneOf(chars: String): ByteParser Int = {
+    let tbl = arrayNew(256, false);
+    buildByteSet(chars, strLen(chars), 0, tbl);
+    let frozen = arrayFreeze(tbl);
+    let lbl = "one of \"" + chars + "\"";
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (b >= 0 && b < 256 && immArrayGet(frozen, b)) {
+                cellSet(s.pos, i + 1);
+                Ok(b)
+            } else byteFail(s, lbl)
+        } else byteFail(s, lbl)
+    }
+}
+
+/// Match any byte NOT present in `chars` using a precomputed 256-entry O(1) lookup table.
+pub def noneOf(chars: String): ByteParser Int = {
+    let tbl = arrayNew(256, false);
+    buildByteSet(chars, strLen(chars), 0, tbl);
+    let frozen = arrayFreeze(tbl);
+    let lbl = "none of \"" + chars + "\"";
+    (s: ByteCursor) -> {
+        let i = cellGet(s.pos);
+        if (i < s.len) {
+            let b = strByteAt(s.src, i);
+            if (!(b >= 0 && b < 256 && immArrayGet(frozen, b))) {
+                cellSet(s.pos, i + 1);
+                Ok(b)
+            } else byteFail(s, lbl)
+        } else byteFail(s, lbl)
+    }
+}
+
+/// Match an exact string literal by direct byte comparison (zero allocation at parse time).
+pub def tag(lit: String): ByteParser String = {
+    let m = strLen(lit);
+    let lbl = "\"" + lit + "\"";
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+            cellSet(s.pos, start + m);
+            Ok(lit)
+        } else byteFail(s, lbl)
+    }
+}
+
+/// Match and discard an exact string literal by direct byte comparison (zero allocation).
+pub def skipTag(lit: String): ByteParser Void = {
+    let m = strLen(lit);
+    let lbl = "\"" + lit + "\"";
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+            cellSet(s.pos, start + m);
+            Ok(())
+        } else byteFail(s, lbl)
+    }
+}
+
+/// Consume exactly `n` bytes and return them as an O(1) zero-copy `String` slice.
+pub def takeN(n: Int): ByteParser String = {
+    let lbl = intToStr(n) + " bytes";
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        if (n < 0 || start + n > s.len) byteFail(s, lbl)
+        else {
+            cellSet(s.pos, start + n);
+            Ok(ptrSliceFromStr(s.src, start, n))
+        }
+    }
+}
+
+/// Run `p` on `ByteCursor` and return the exact zero-copy input slice it consumed.
+pub def recognize(p: ByteParser a): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let _ = p(s)?;
+        Ok(ptrSliceFromStr(s.src, start, cellGet(s.pos) - start))
+    }
+
+def scanWhileLoop(src: String, len: Int, pred: Int -> Bool, i: Int): Int =
+    if (i < len && pred(strByteAt(src, i))) scanWhileLoop(src, len, pred, i + 1)
+    else i
+
+/// Consume zero or more bytes satisfying `pred` and return an O(1) slice.
+pub def takeWhile(pred: Int -> Bool): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanWhileLoop(s.src, s.len, pred, start);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
+    }
+
+/// Consume one or more bytes satisfying `pred` and return an O(1) slice.
+pub def takeWhile1(pred: Int -> Bool, expected: String): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanWhileLoop(s.src, s.len, pred, start);
+        if (end == start) byteFail(s, expected)
+        else {
+            cellSet(s.pos, end);
+            Ok(ptrSliceFromStr(s.src, start, end - start))
+        }
+    }
+
+/// Skip zero or more bytes satisfying `pred` (zero allocation).
+pub def skipWhile(pred: Int -> Bool): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanWhileLoop(s.src, s.len, pred, start);
+        if (end != start) cellSet(s.pos, end) else ();
+        Ok(())
+    }
+
+/// Skip one or more bytes satisfying `pred` (zero allocation).
+pub def skipWhile1(pred: Int -> Bool, expected: String): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanWhileLoop(s.src, s.len, pred, start);
+        if (end == start) byteFail(s, expected)
+        else {
+            cellSet(s.pos, end);
+            Ok(())
+        }
+    }
+
+def scanUntilByteScalar(src: String, len: Int, stop: Int, i: Int): Int =
+    if (i < len && strByteAt(src, i) != stop) scanUntilByteScalar(src, len, stop, i + 1)
+    else i
+
+def scanUntilByteSimd(src: String, len: Int, stop32: U8x32, stop16: U8x16, stop: Int, start: Int): Int =
+    if (start + 16 > len) scanUntilByteScalar(src, len, stop, start)
+    else {
+        let cur = cellNew(start);
+        let found = cellNew(-1);
+        while (cellGet(found) < 0 && cellGet(cur) + 32 <= len) {
+            let off = cellGet(cur);
+            let v32: U8x32 = simdLoadStr(src, off);
+            let m32 = v32 ==~ stop32;
+            if (reduceBitOr(maskRaw(m32)) != 0) {
+                cellSet(found, off + firstTrue(m32))
+            } else {
+                cellSet(cur, off + 32)
+            }
+        };
+        if (cellGet(found) >= 0) cellGet(found)
+        else if (cellGet(cur) + 16 <= len) {
+            let off = cellGet(cur);
+            let v16: U8x16 = simdLoadStr(src, off);
+            let m16 = v16 ==~ stop16;
+            if (reduceBitOr(maskRaw(m16)) != 0) off + firstTrue(m16)
+            else scanUntilByteScalar(src, len, stop, off + 16)
+        } else scanUntilByteScalar(src, len, stop, cellGet(cur))
+    }
+
+/// Consume bytes until `stop` byte (not consumed) or EOF, returning an O(1) zero-copy slice (32B/iter SIMD).
+pub def takeUntilByte(stop: Int): ByteParser String = {
+    let stop32: U8x32 = splat(stop);
+    let stop16: U8x16 = splat(stop);
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanUntilByteSimd(s.src, s.len, stop32, stop16, stop, start);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
+    }
+}
+
+/// Skip bytes until `stop` byte (not consumed) or EOF (zero allocation, 32B/iter SIMD).
+pub def skipUntilByte(stop: Int): ByteParser Void = {
+    let stop32: U8x32 = splat(stop);
+    let stop16: U8x16 = splat(stop);
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanUntilByteSimd(s.src, s.len, stop32, stop16, stop, start);
+        if (end != start) cellSet(s.pos, end) else ();
+        Ok(())
+    }
+}
+
+def skipSpacesScalar(src: String, len: Int, i: Int): Int =
+    if (i >= len) i
+    else {
+        let c = strByteAt(src, i);
+        if (c == 32 || c == 9 || c == 10 || c == 13) skipSpacesScalar(src, len, i + 1)
+        else i
+    }
+
+def skipSpacesSimd(src: String, len: Int, i: Int): Int =
+    if (i + 16 <= len) {
+        let v: U8x16 = simdLoadStr(src, i);
+        let ws = (v ==~ ' ') | (v ==~ '\t') | (v ==~ '\n') | (v ==~ '\r');
+        let stop = ~ws;
+        if (any(stop)) i + firstTrue(stop)
+        else skipSpacesSimd(src, len, i + 16)
+    } else skipSpacesScalar(src, len, i)
+
+def skipSpacesRaw(s: ByteCursor): Void = {
+    let i = cellGet(s.pos);
+    if (i < s.len) {
+        let c = strByteAt(s.src, i);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            cellSet(s.pos, skipSpacesSimd(s.src, s.len, i + 1))
+        } else ()
+    } else ()
+}
+
+/// Inline SIMD-accelerated ASCII whitespace skipper (`' '`, `'\t'`, `'\n'`, `'\r'`; zero allocation).
+pub def skipSpaces(s: ByteCursor): Result Void ParseFail = {
+    skipSpacesRaw(s);
+    Ok(())
+}
+
+/// SIMD-accelerated skipper requiring at least one ASCII whitespace byte.
+pub def skipSpaces1(s: ByteCursor): Result Void ParseFail = {
+    let start = cellGet(s.pos);
+    let end =
+        if (start < s.len) {
+            let c = strByteAt(s.src, start);
+            if (c == 32 || c == 9 || c == 10 || c == 13) skipSpacesSimd(s.src, s.len, start + 1)
+            else start
+        } else start;
+    if (end == start) byteFail(s, "whitespace")
+    else {
+        cellSet(s.pos, end);
+        Ok(())
+    }
+}
+
+def skipHorizScalar(src: String, len: Int, i: Int): Int =
+    if (i >= len) i
+    else {
+        let c = strByteAt(src, i);
+        if (c == 32 || c == 9) skipHorizScalar(src, len, i + 1)
+        else i
+    }
+
+def skipHorizSimd(src: String, len: Int, i: Int): Int =
+    if (i + 16 <= len) {
+        let v: U8x16 = simdLoadStr(src, i);
+        let stop = ~((v ==~ ' ') | (v ==~ '\t'));
+        if (any(stop)) i + firstTrue(stop)
+        else skipHorizSimd(src, len, i + 16)
+    } else skipHorizScalar(src, len, i)
+
+/// SIMD-accelerated horizontal whitespace skipper (`' '` and `'\t'`).
+pub def skipHorizontalSpaces(s: ByteCursor): Result Void ParseFail = {
+    let start = cellGet(s.pos);
+    let end =
+        if (start < s.len) {
+            let c = strByteAt(s.src, start);
+            if (c == 32 || c == 9) skipHorizSimd(s.src, s.len, start + 1)
+            else start
+        } else start;
+    if (end != start) cellSet(s.pos, end) else ();
+    Ok(())
+}
+
+def skipSpacesTrackNlScalar(src: String, len: Int, i: Int, sawNl: Bool): (Int, Bool) =
+    if (i >= len) (i, sawNl)
+    else {
+        let c = strByteAt(src, i);
+        if (c == 10) skipSpacesTrackNlScalar(src, len, i + 1, true)
+        else if (c == 32 || c == 9 || c == 13) skipSpacesTrackNlScalar(src, len, i + 1, sawNl)
+        else (i, sawNl)
+    }
+
+def skipTriviaLoop(
+    src: String,
+    len: Int,
+    commentPrefix: String,
+    cmLen: Int,
+    nl32: U8x32,
+    nl16: U8x16,
+    i: Int,
+    sawNl: Bool
+): (Int, Bool) =
+    if (i >= len) (i, sawNl)
+    else {
+        let (afterWs, wsNl) = skipSpacesTrackNlScalar(src, len, i, sawNl);
+        if (cmLen > 0 && afterWs + cmLen <= len && matchTagLoop(src, afterWs, commentPrefix, cmLen, 0)) {
+            let lineEnd = scanUntilByteSimd(src, len, nl32, nl16, 10, afterWs + cmLen);
+            if (lineEnd < len) {
+                skipTriviaLoop(src, len, commentPrefix, cmLen, nl32, nl16, lineEnd + 1, true)
+            } else {
+                (lineEnd, wsNl)
+            }
+        } else {
+            (afterWs, wsNl)
+        }
+    }
+
+/// Skip ASCII whitespace and optional line comments (`lineCommentPrefix`, e.g. `"//"` or `""`),
+/// updating `hadNewline(s)` to `true` iff at least one `'\n'` was crossed.
+pub def skipTrivia(s: ByteCursor, lineCommentPrefix: String): Void = {
+    let start = cellGet(s.pos);
+    let cmLen = strLen(lineCommentPrefix);
+    if (start >= s.len) {
+        ctxSetNl(s.ctx, false)
+    } else {
+        let c0 = strByteAt(s.src, start);
+        let isWs = c0 == 32 || c0 == 9 || c0 == 10 || c0 == 13;
+        let isCm = cmLen > 0 && c0 == strByteAt(lineCommentPrefix, 0);
+        if (!isWs && !isCm) {
+            ctxSetNl(s.ctx, false)
+        } else {
+            let nl32: U8x32 = splat(10);
+            let nl16: U8x16 = splat(10);
+            let (end, sawNl) = skipTriviaLoop(s.src, s.len, lineCommentPrefix, cmLen, nl32, nl16, start, false);
+            cellSet(s.pos, end);
+            ctxSetNl(s.ctx, sawNl)
+        }
+    }
+}
+
+def copyVecToMutToks(v: Vec (TokEntry t), out: MutArray (TokEntry t), n: Int, idx: Int): Void =
+    if (idx >= n) ()
+    else {
+        match vecGet(v, idx) {
+            Some(item) -> arraySet(out, idx, item),
+            None -> (),
+        };
+        copyVecToMutToks(v, out, n, idx + 1)
+    }
+
+def freezeTokVec(v: Vec (TokEntry t)): ImmArray (TokEntry t) = {
+    let n = vecLen(v);
+    match vecGet(v, 0) {
+        None -> arrayFreeze(arrayNewZeroed(0)),
+        Some(first) -> {
+            let arr = arrayNew(n, first);
+            copyVecToMutToks(v, arr, n, 1);
+            arrayFreeze(arr)
+        },
+    }
+}
+
+def tokenizeLoop(
+    s: ByteCursor,
+    tokP: ByteParser t,
+    skipTriviaFn: ByteCursor -> Void,
+    fileId: Int,
+    out: Vec (TokEntry t)
+): Result (ImmArray (TokEntry t)) ParseError = {
+    ctxSetNl(s.ctx, false);
+    skipTriviaFn(s);
+    let start = cellGet(s.pos);
+    if (start >= s.len) {
+        Ok(freezeTokVec(out))
+    } else {
+        let m = cellGet(s.ctx);
+        let nl = m.nl;
+        match tokP(s) {
+            Ok(kind) -> {
+                let end = cellGet(s.pos);
+                if (end <= start) {
+                    let _: Result Void ParseFail = ctxFailAt(s.ctx, start, "non-empty token", "");
+                    Err(finishErrorFor(s))
+                } else {
+                    vecPush(out, TokEntry {
+                        kind: kind,
+                        span: Span { fileId: fileId, start: start, end: end },
+                        hadNewline: nl,
+                    });
+                    tokenizeLoop(s, tokP, skipTriviaFn, fileId, out)
+                }
+            },
+            Err(_) -> Err(finishErrorFor(s)),
+        }
+    }
+}
+
+/// Lex `src` into an `ImmArray (TokEntry t)` using `tokP` and `skipTriviaFn`, recording exact
+/// per-token byte `Span`s and `hadNewline` flags in a single pass.
+pub def tokenizeWith(
+    tokP: ByteParser t,
+    skipTriviaFn: ByteCursor -> Void,
+    sourceName: String,
+    fileId: Int,
+    src: String
+): Result (ImmArray (TokEntry t)) ParseError = {
+    let s = newByteCursor(src, sourceName, fileId);
+    let out: Vec (TokEntry t) = vecWithCap((s.len >>> 2) + 8);
+    tokenizeLoop(s, tokP, skipTriviaFn, fileId, out)
+}
+
+/// Convenience lexer using `skipTrivia(s, lineCommentPrefix)` (pass `""` for whitespace-only).
+pub def tokenize(
+    tokP: ByteParser t,
+    lineCommentPrefix: String,
+    sourceName: String,
+    src: String
+): Result (ImmArray (TokEntry t)) ParseError =
+    tokenizeWith(tokP, (s: ByteCursor) -> skipTrivia(s, lineCommentPrefix), sourceName, 0, src)
+
+/// Run `p` on `ByteCursor` and consume any trailing ASCII whitespace.
+pub def lexeme(p: ByteParser a): ByteParser a =
+    (s: ByteCursor) -> {
+        let v = p(s)?;
+        skipSpacesRaw(s);
+        Ok(v)
+    }
+
+/// Direct-style step: run `p(s)` and consume trailing ASCII whitespace without building a closure.
+pub def lex(s: ByteCursor, p: ByteParser a): Result a ParseFail = {
+    let v = p(s)?;
+    skipSpacesRaw(s);
+    Ok(v)
+}
+
+/// Run `p` on `ByteCursor` and skip trailing whitespace + `lineCommentPrefix` comments, updating `hadNewline`.
+pub def lexemeTrivia(p: ByteParser a, lineCommentPrefix: String): ByteParser a =
+    (s: ByteCursor) -> {
+        let v = p(s)?;
+        skipTrivia(s, lineCommentPrefix);
+        Ok(v)
+    }
+
+/// Match `lit` followed by trailing ASCII whitespace, returning `lit`.
+pub def symbol(lit: String): ByteParser String = lexeme(tag(lit))
+
+/// Match and discard `lit` followed by trailing ASCII whitespace.
+pub def skipSymbol(lit: String): ByteParser Void = lexeme(skipTag(lit))
+
+/// Direct-style step: match `lit` + trailing ASCII whitespace (zero closure allocation).
+pub def eatSymbol(s: ByteCursor, lit: String): Result Void ParseFail = {
+    let m = strLen(lit);
+    let start = cellGet(s.pos);
+    if (m == 1) {
+        if (start < s.len && strByteAt(s.src, start) == strByteAt(lit, 0)) {
+            cellSet(s.pos, start + 1);
+            skipSpacesRaw(s);
+            Ok(())
+        } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", "")
+    } else if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+        cellSet(s.pos, start + m);
+        skipSpacesRaw(s);
+        Ok(())
+    } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", "")
+}
+
+/// Direct-style step: match `lit` + trailing ASCII whitespace, attaching `hint` on mismatch.
+pub def expectSymbol(s: ByteCursor, lit: String, hint: String): Result Void ParseFail = {
+    let m = strLen(lit);
+    let start = cellGet(s.pos);
+    if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
+        cellSet(s.pos, start + m);
+        skipSpacesRaw(s);
+        Ok(())
+    } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", hint)
+}
+
+def scanIdentScalar(src: String, len: Int, i: Int): Int =
+    if (i < len && isIdentContByte(strByteAt(src, i))) scanIdentScalar(src, len, i + 1)
+    else i
+
+def scanIdentSimd(src: String, len: Int, start: Int): Int =
+    if (start + 16 > len) scanIdentScalar(src, len, start)
+    else {
+        let bit5: U8x16 = splat(32);
+        let cur = cellNew(start);
+        let found = cellNew(-1);
+        while (cellGet(found) < 0 && cellGet(cur) + 16 <= len) {
+            let off = cellGet(cur);
+            let v: U8x16 = simdLoadStr(src, off);
+            let lower = (v | bit5) - 97;
+            let digit = v - 48;
+            let stop = ~((lower <~ 26) | (digit <~ 10) | (v ==~ '_'));
+            if (reduceBitOr(maskRaw(stop)) != 0) {
+                cellSet(found, off + firstTrue(stop))
+            } else {
+                cellSet(cur, off + 16)
+            }
+        };
+        if (cellGet(found) >= 0) cellGet(found)
+        else scanIdentScalar(src, len, cellGet(cur))
+    }
+
+/// Fast SIMD-accelerated ASCII identifier scanner (`[A-Za-z_][A-Za-z0-9_]*`, O(1) slice).
+pub def ident(s: ByteCursor): Result String ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || !isIdentStartByte(strByteAt(s.src, start))) {
+        byteFail(s, "identifier")
+    } else {
+        let end = scanIdentSimd(s.src, s.len, start + 1);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
+    }
+}
+
+/// Zero-copy `Span` variant of `ident` (zero heap string allocation).
+pub def identSpan(s: ByteCursor): Result Span ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || !isIdentStartByte(strByteAt(s.src, start))) {
+        byteFail(s, "identifier")
+    } else {
+        let end = scanIdentSimd(s.src, s.len, start + 1);
+        cellSet(s.pos, end);
+        let m = cellGet(s.ctx);
+        Ok(Span { fileId: m.fileId, start: start, end: end })
+    }
+}
+
+def scanBoundedIntLoop(src: String, len: Int, limit: Int64, i: Int, acc: Int64): (Int, Int64, Bool) =
+    if (i >= len) (i, acc, false)
+    else {
+        let b = strByteAt(src, i);
+        if (b >= 48 && b <= 57) {
+            let next = acc * intToI64(10) + intToI64(b - 48);
+            if (next > limit) (i, acc, true)
+            else scanBoundedIntLoop(src, len, limit, i + 1, next)
+        } else (i, acc, false)
+    }
+
+/// Fast unsigned decimal `Int` scanner (direct register accumulation, zero string allocation).
+pub def uint(s: ByteCursor): Result Int ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || !isDigitByte(strByteAt(s.src, start))) {
+        byteFail(s, "unsigned integer")
+    } else {
+        let (end, acc, overflow) = scanBoundedIntLoop(s.src, s.len, intToI64(2147483647), start, intToI64(0));
+        if (overflow) byteFailAt(s, start, "32-bit unsigned integer")
+        else {
+            cellSet(s.pos, end);
+            Ok(i64ToInt(acc))
+        }
+    }
+}
+
+/// Fast signed decimal `Int` scanner (direct register accumulation, zero string allocation).
+pub def decInt(s: ByteCursor): Result Int ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len) byteFail(s, "integer")
+    else {
+        let neg = strByteAt(s.src, start) == 45;
+        let dStart = if (neg) start + 1 else start;
+        if (dStart >= s.len || !isDigitByte(strByteAt(s.src, dStart))) {
+            byteFail(s, "integer")
+        } else {
+            let limit = if (neg) intToI64(2147483647) + intToI64(1) else intToI64(2147483647);
+            let (end, acc, overflow) = scanBoundedIntLoop(s.src, s.len, limit, dStart, intToI64(0));
+            if (overflow) byteFailAt(s, start, "32-bit integer")
+            else {
+                cellSet(s.pos, end);
+                if (neg) Ok(i64ToInt(intToI64(0) - acc))
+                else Ok(i64ToInt(acc))
+            }
+        }
+    }
+}
+
+def scanInt64Loop(src: String, len: Int, i: Int, acc: Int64): (Int, Int64) =
+    if (i >= len) (i, acc)
+    else {
+        let b = strByteAt(src, i);
+        if (b >= 48 && b <= 57) scanInt64Loop(src, len, i + 1, acc * intToI64(10) + intToI64(b - 48))
+        else (i, acc)
+    }
+
+/// Fast signed decimal `Int64` scanner (direct register accumulation, zero string allocation).
+pub def decInt64(s: ByteCursor): Result Int64 ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len) byteFail(s, "64-bit integer")
+    else {
+        let neg = strByteAt(s.src, start) == 45;
+        let dStart = if (neg) start + 1 else start;
+        if (dStart >= s.len || !isDigitByte(strByteAt(s.src, dStart))) {
+            byteFail(s, "64-bit integer")
+        } else {
+            let (end, acc) = scanInt64Loop(s.src, s.len, dStart, intToI64(0));
+            cellSet(s.pos, end);
+            if (neg) Ok(intToI64(0) - acc) else Ok(acc)
+        }
+    }
+}
+
+def hexDigitVal(b: Int): Int =
+    if (b >= 48 && b <= 57) b - 48
+    else if (b >= 65 && b <= 70) b - 55
+    else if (b >= 97 && b <= 102) b - 87
+    else -1
+
+def scanHexLoop(src: String, len: Int, i: Int, acc: Int64): (Int, Int64) =
+    if (i >= len) (i, acc)
+    else {
+        let dv = hexDigitVal(strByteAt(src, i));
+        if (dv >= 0) scanHexLoop(src, len, i + 1, (acc << 4) | intToI64(dv))
+        else (i, acc)
+    }
+
+/// Fast hexadecimal unsigned `Int` scanner (one or more `[0-9a-fA-F]`, zero string allocation).
+pub def hexInt(s: ByteCursor): Result Int ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || hexDigitVal(strByteAt(s.src, start)) < 0) {
+        byteFail(s, "hexadecimal integer")
+    } else {
+        let (end, acc) = scanHexLoop(s.src, s.len, start, intToI64(0));
+        cellSet(s.pos, end);
+        Ok(i64ToInt(acc))
+    }
+}
+
+def pow10Exact(e: Int): Float =
+    if (e <= 11) {
+        if (e <= 5) {
+            if (e == 0) 1.0
+            else if (e == 1) 10.0
+            else if (e == 2) 100.0
+            else if (e == 3) 1000.0
+            else if (e == 4) 10000.0
+            else 100000.0
+        } else {
+            if (e == 6) 1000000.0
+            else if (e == 7) 10000000.0
+            else if (e == 8) 100000000.0
+            else if (e == 9) 1000000000.0
+            else if (e == 10) 10000000000.0
+            else 100000000000.0
+        }
+    } else {
+        if (e <= 17) {
+            if (e == 12) 1000000000000.0
+            else if (e == 13) 10000000000000.0
+            else if (e == 14) 100000000000000.0
+            else if (e == 15) 1000000000000000.0
+            else if (e == 16) 10000000000000000.0
+            else 100000000000000000.0
+        } else {
+            if (e == 18) 1000000000000000000.0
+            else if (e == 19) 10000000000000000000.0
+            else if (e == 20) 100000000000000000000.0
+            else if (e == 21) 1000000000000000000000.0
+            else 10000000000000000000000.0
+        }
+    }
+
+def u53ToFloat(mant: Int64): Float = {
+    let hi = i64ToInt(mant >>> 28);
+    let lo = i64ToInt(mant) & 0x0FFFFFFF;
+    intToFloat(hi) * 268435456.0 + intToFloat(lo)
+}
+
+def scanFloatMantLoop(
+    src: String,
+    len: Int,
+    thresh: Int64,
+    i: Int,
+    mant: Int64,
+    expAdj: Int,
+    isFrac: Bool,
+    exact: Bool
+): (Int, Int64, Int, Bool) =
+    if (i >= len) (i, mant, expAdj, exact)
+    else {
+        let d = strByteAt(src, i) - 48;
+        if (d < 0 || d > 9) (i, mant, expAdj, exact)
+        else if (exact) {
+            if (mant < thresh || (mant == thresh && d <= 1)) {
+                let nextMant = mant * intToI64(10) + intToI64(d);
+                let nextAdj = if (isFrac) expAdj - 1 else expAdj;
+                scanFloatMantLoop(src, len, thresh, i + 1, nextMant, nextAdj, isFrac, true)
+            } else if (d == 0 && !isFrac) {
+                scanFloatMantLoop(src, len, thresh, i + 1, mant, expAdj + 1, false, true)
+            } else {
+                scanFloatMantLoop(src, len, thresh, i + 1, mant, expAdj, isFrac, false)
+            }
+        } else {
+            scanFloatMantLoop(src, len, thresh, i + 1, mant, expAdj, isFrac, false)
+        }
+    }
+
+def scanExpDigitsLoop(src: String, len: Int, i: Int, acc: Int): (Int, Int) =
+    if (i >= len) (i, acc)
+    else {
+        let d = strByteAt(src, i) - 48;
+        if (d < 0 || d > 9) (i, acc)
+        else {
+            let nextAcc = if (acc < 10000) acc * 10 + d else 10000;
+            scanExpDigitsLoop(src, len, i + 1, nextAcc)
+        }
+    }
+
+/// Fast floating-point literal scanner (`-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`).
+///
+/// Uses Clinger's IEEE-754 exact register fast path (`mant <= 2^53 - 1` and `|exp10| <= 22`)
+/// with zero substring allocation, falling back to `parseFloat` only on >53-bit mantissas
+/// or extreme exponents for 100% bit-exact IEEE-754 rounding.
+pub def floatLit(s: ByteCursor): Result Float ParseFail = {
+    let thresh: Int64 = intToI64(900719925) * intToI64(1000000) + intToI64(474099);
+    let start = cellGet(s.pos);
+    let neg = start < s.len && strByteAt(s.src, start) == 45;
+    let i0 = if (neg) start + 1 else start;
+    let (i1, m1, adj1, ex1) = scanFloatMantLoop(s.src, s.len, thresh, i0, intToI64(0), 0, false, true);
+    if (i1 == i0) {
+        byteFail(s, "number")
+    } else {
+        let (i2, m2, adj2, ex2) =
+            if (i1 < s.len && strByteAt(s.src, i1) == 46) {
+                let (fEnd, fm, fadj, fex) = scanFloatMantLoop(s.src, s.len, thresh, i1 + 1, m1, adj1, true, ex1);
+                if (fEnd == i1 + 1) (-1, fm, fadj, false) else (fEnd, fm, fadj, fex)
+            } else (i1, m1, adj1, ex1);
+        if (i2 < 0) {
+            byteFailAt(s, start, "number")
+        } else {
+            let (i3, exp10, ex3) =
+                if (i2 < s.len && (strByteAt(s.src, i2) == 101 || strByteAt(s.src, i2) == 69)) {
+                    let e0 = i2 + 1;
+                    let (expNeg, e1) =
+                        if (e0 < s.len && strByteAt(s.src, e0) == 45) (true, e0 + 1)
+                        else if (e0 < s.len && strByteAt(s.src, e0) == 43) (false, e0 + 1)
+                        else (false, e0);
+                    let (eEnd, expMag) = scanExpDigitsLoop(s.src, s.len, e1, 0);
+                    if (eEnd == e1) (-1, 0, false)
+                    else {
+                        let signedExp = if (expNeg) 0 - expMag else expMag;
+                        let totalExp = adj2 + signedExp;
+                        (eEnd, totalExp, ex2 && expMag < 10000)
+                    }
+                } else (i2, adj2, ex2);
+            if (i3 < 0) {
+                byteFailAt(s, start, "number")
+            } else if (ex3 && exp10 >= -22 && exp10 <= 22) {
+                cellSet(s.pos, i3);
+                if (m2 == intToI64(0)) {
+                    Ok(if (neg) -0.0 else 0.0)
+                } else {
+                    let mf = u53ToFloat(m2);
+                    let mag =
+                        if (exp10 == 0) mf
+                        else if (exp10 > 0) mf * pow10Exact(exp10)
+                        else mf / pow10Exact(0 - exp10);
+                    Ok(if (neg) -mag else mag)
+                }
+            } else {
+                match parseFloat(ptrSliceFromStr(s.src, start, i3 - start)) {
+                    Ok(f) -> {
+                        cellSet(s.pos, i3);
+                        Ok(f)
+                    },
+                    Err(_) -> byteFailAt(s, start, "number"),
+                }
+            }
+        }
+    }
+}
+
+def pushUtf8Codepoint(buf: StringBuf, cp: Int): Void =
+    if (cp < 128) {
+        bufPushByte(buf, cp)
+    } else if (cp < 2048) {
+        bufPushByte(buf, 192 | (cp >>> 6));
+        bufPushByte(buf, 128 | (cp & 63))
+    } else if (cp < 65536) {
+        bufPushByte(buf, 224 | (cp >>> 12));
+        bufPushByte(buf, 128 | ((cp >>> 6) & 63));
+        bufPushByte(buf, 128 | (cp & 63))
+    } else {
+        bufPushByte(buf, 240 | (cp >>> 18));
+        bufPushByte(buf, 128 | ((cp >>> 12) & 63));
+        bufPushByte(buf, 128 | ((cp >>> 6) & 63));
+        bufPushByte(buf, 128 | (cp & 63))
+    }
+
+def readHex4At(src: String, len: Int, idx: Int): Int =
+    if (idx + 4 > len) -1
+    else {
+        let b0 = hexDigitVal(strByteAt(src, idx));
+        let b1 = hexDigitVal(strByteAt(src, idx + 1));
+        let b2 = hexDigitVal(strByteAt(src, idx + 2));
+        let b3 = hexDigitVal(strByteAt(src, idx + 3));
+        if (b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0) -1
+        else (b0 << 12) | (b1 << 8) | (b2 << 4) | b3
+    }
+
+def scanQuotedScalar(src: String, len: Int, i: Int): Int =
+    if (i >= len) -(i + 1)
+    else {
+        let c = strByteAt(src, i);
+        if (c == 34) i
+        else if (c == 92 || c < 32) -(i + 1)
+        else scanQuotedScalar(src, len, i + 1)
+    }
+
+def scanQuotedFast(src: String, len: Int, i: Int): Int =
+    if (i + 16 > len) scanQuotedScalar(src, len, i)
+    else {
+        let v0: U8x16 = simdLoadStr(src, i);
+        let m0 = (v0 ==~ '"') | (v0 ==~ '\\') | (v0 <~ ' ');
+        if (reduceBitOr(maskRaw(m0)) != 0) {
+            let hit = i + firstTrue(m0);
+            if (strByteAt(src, hit) == 34) hit else -(hit + 1)
+        } else {
+            let cur = cellNew(i + 16);
+            let found = cellNew(-1);
+            while (cellGet(found) < 0 && cellGet(cur) + 32 <= len) {
+                let off = cellGet(cur);
+                let v32: U8x32 = simdLoadStr(src, off);
+                let m32 = (v32 ==~ '"') | (v32 ==~ '\\') | (v32 <~ ' ');
+                if (reduceBitOr(maskRaw(m32)) != 0) {
+                    cellSet(found, off + firstTrue(m32))
+                } else {
+                    cellSet(cur, off + 32)
+                }
+            };
+            if (cellGet(found) >= 0) {
+                let hit = cellGet(found);
+                if (strByteAt(src, hit) == 34) hit else -(hit + 1)
+            } else if (cellGet(cur) + 16 <= len) {
+                let off = cellGet(cur);
+                let v16: U8x16 = simdLoadStr(src, off);
+                let m16 = (v16 ==~ '"') | (v16 ==~ '\\') | (v16 <~ ' ');
+                if (reduceBitOr(maskRaw(m16)) != 0) {
+                    let hit = off + firstTrue(m16);
+                    if (strByteAt(src, hit) == 34) hit else -(hit + 1)
+                } else scanQuotedScalar(src, len, off + 16)
+            } else scanQuotedScalar(src, len, cellGet(cur))
+        }
+    }
+
+def scanQuotedSlow(s: ByteCursor, buf: StringBuf, idx: Int): Result String ParseFail =
+    if (idx >= s.len) {
+        byteFailAt(s, idx, "closing '\"'")
+    } else {
+        let c = strByteAt(s.src, idx);
+        if (c == 34) {
+            cellSet(s.pos, idx + 1);
+            Ok(bufToString(buf))
+        } else if (c == 92) {
+            if (idx + 1 >= s.len) {
+                byteFailAt(s, idx, "escape character")
+            } else {
+                let esc = strByteAt(s.src, idx + 1);
+                if (esc == 34) { bufPushByte(buf, 34); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 92) { bufPushByte(buf, 92); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 47) { bufPushByte(buf, 47); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 98) { bufPushByte(buf, 8); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 102) { bufPushByte(buf, 12); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 110) { bufPushByte(buf, 10); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 114) { bufPushByte(buf, 13); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 116) { bufPushByte(buf, 9); scanQuotedSlow(s, buf, idx + 2) }
+                else if (esc == 117) {
+                    let cp = readHex4At(s.src, s.len, idx + 2);
+                    if (cp < 0) {
+                        byteFailAt(s, idx, "4 hex digits after \\u")
+                    } else if (cp >= 55296 && cp <= 56319 && idx + 11 < s.len && strByteAt(s.src, idx + 6) == 92 && strByteAt(s.src, idx + 7) == 117) {
+                        let low = readHex4At(s.src, s.len, idx + 8);
+                        if (low >= 56320 && low <= 57343) {
+                            let full = 65536 + ((cp - 55296) << 10) + (low - 56320);
+                            pushUtf8Codepoint(buf, full);
+                            scanQuotedSlow(s, buf, idx + 12)
+                        } else {
+                            pushUtf8Codepoint(buf, cp);
+                            scanQuotedSlow(s, buf, idx + 6)
+                        }
+                    } else {
+                        pushUtf8Codepoint(buf, cp);
+                        scanQuotedSlow(s, buf, idx + 6)
+                    }
+                } else {
+                    byteFailAt(s, idx, "valid escape sequence")
+                }
+            }
+        } else if (c < 32) {
+            byteFailAt(s, idx, "valid string character")
+        } else {
+            bufPushByte(buf, c);
+            scanQuotedSlow(s, buf, idx + 1)
+        }
+    }
+
+/// Fast SIMD double-quoted string scanner with RFC 8259 escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
+pub def quotedString(s: ByteCursor): Result String ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || strByteAt(s.src, start) != 34) {
+        byteFail(s, "quoted string")
+    } else {
+        let contentStart = start + 1;
+        let fastRes = scanQuotedFast(s.src, s.len, contentStart);
+        if (fastRes >= 0) {
+            cellSet(s.pos, fastRes + 1);
+            Ok(ptrSliceFromStr(s.src, contentStart, fastRes - contentStart))
+        } else {
+            let stopIdx = (-fastRes) - 1;
+            if (stopIdx >= s.len) {
+                byteFailAt(s, stopIdx, "closing '\"'")
+            } else if (strByteAt(s.src, stopIdx) < 32) {
+                byteFailAt(s, stopIdx, "valid string character")
+            } else {
+                let buf = bufNew();
+                if (stopIdx > contentStart) {
+                    bufPushStr(buf, ptrSliceFromStr(s.src, contentStart, stopIdx - contentStart))
+                } else ();
+                scanQuotedSlow(s, buf, stopIdx)
+            }
+        }
+    }
+}
+
+def validateQuotedSlowSpan(s: ByteCursor, fileId: Int, contentStart: Int, idx: Int): Result Span ParseFail =
+    if (idx >= s.len) {
+        byteFailAt(s, idx, "closing '\"'")
+    } else {
+        let c = strByteAt(s.src, idx);
+        if (c == 34) {
+            cellSet(s.pos, idx + 1);
+            Ok(Span { fileId: fileId, start: contentStart, end: idx })
+        } else if (c == 92) {
+            if (idx + 1 >= s.len) {
+                byteFailAt(s, idx, "escape character")
+            } else {
+                let esc = strByteAt(s.src, idx + 1);
+                if (esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116) {
+                    validateQuotedSlowSpan(s, fileId, contentStart, idx + 2)
+                } else if (esc == 117) {
+                    let cp = readHex4At(s.src, s.len, idx + 2);
+                    if (cp < 0) byteFailAt(s, idx, "4 hex digits after \\u")
+                    else validateQuotedSlowSpan(s, fileId, contentStart, idx + 6)
+                } else byteFailAt(s, idx, "valid escape sequence")
+            }
+        } else if (c < 32) {
+            byteFailAt(s, idx, "valid string character")
+        } else validateQuotedSlowSpan(s, fileId, contentStart, idx + 1)
+    }
+
+/// Zero-copy `Span` variant of `quotedString`: validates RFC 8259 syntax and returns the interior
+/// byte `Span` (between quotes) with zero `String` or `StringBuf` allocation.
+pub def quotedStringSpan(s: ByteCursor): Result Span ParseFail = {
+    let start = cellGet(s.pos);
+    if (start >= s.len || strByteAt(s.src, start) != 34) {
+        byteFail(s, "quoted string")
+    } else {
+        let m = cellGet(s.ctx);
+        let contentStart = start + 1;
+        let fastRes = scanQuotedFast(s.src, s.len, contentStart);
+        if (fastRes >= 0) {
+            cellSet(s.pos, fastRes + 1);
+            Ok(Span { fileId: m.fileId, start: contentStart, end: fastRes })
+        } else {
+            let stopIdx = (-fastRes) - 1;
+            if (stopIdx >= s.len) byteFailAt(s, stopIdx, "closing '\"'")
+            else if (strByteAt(s.src, stopIdx) < 32) byteFailAt(s, stopIdx, "valid string character")
+            else validateQuotedSlowSpan(s, m.fileId, contentStart, stopIdx)
+        }
+    }
+}
+
+// ============================================================================
+// SIMD Nibble-LUT `SimdByteSet` Scanners (`std.simd`)
+// ============================================================================
+
+def scanByteSetWhileScalar(src: String, len: Int, bs: SimdByteSet, i: Int): Int =
+    if (i < len && byteSetContains(bs, strByteAt(src, i))) scanByteSetWhileScalar(src, len, bs, i + 1)
+    else i
+
+def scanByteSetWhileSimd(src: String, len: Int, bs: SimdByteSet, start: Int): Int =
+    if (start + 16 > len) scanByteSetWhileScalar(src, len, bs, start)
+    else {
+        let cur = cellNew(start);
+        let found = cellNew(-1);
+        while (cellGet(found) < 0 && cellGet(cur) + 32 <= len) {
+            let off = cellGet(cur);
+            let v32: U8x32 = simdLoadStr(src, off);
+            let stop = ~matchByteSet32(bs, v32);
+            if (reduceBitOr(maskRaw(stop)) != 0) {
+                cellSet(found, off + firstTrue(stop))
+            } else {
+                cellSet(cur, off + 32)
+            }
+        };
+        if (cellGet(found) >= 0) cellGet(found)
+        else if (cellGet(cur) + 16 <= len) {
+            let off = cellGet(cur);
+            let v16: U8x16 = simdLoadStr(src, off);
+            let stop = ~matchByteSet16(bs, v16);
+            if (reduceBitOr(maskRaw(stop)) != 0) off + firstTrue(stop)
+            else scanByteSetWhileScalar(src, len, bs, off + 16)
+        } else scanByteSetWhileScalar(src, len, bs, cellGet(cur))
+    }
+
+def scanByteSetUntilScalar(src: String, len: Int, bs: SimdByteSet, i: Int): Int =
+    if (i < len && !byteSetContains(bs, strByteAt(src, i))) scanByteSetUntilScalar(src, len, bs, i + 1)
+    else i
+
+def scanByteSetUntilSimd(src: String, len: Int, bs: SimdByteSet, start: Int): Int =
+    if (start + 16 > len) scanByteSetUntilScalar(src, len, bs, start)
+    else {
+        let cur = cellNew(start);
+        let found = cellNew(-1);
+        while (cellGet(found) < 0 && cellGet(cur) + 32 <= len) {
+            let off = cellGet(cur);
+            let v32: U8x32 = simdLoadStr(src, off);
+            let hit = matchByteSet32(bs, v32);
+            if (reduceBitOr(maskRaw(hit)) != 0) {
+                cellSet(found, off + firstTrue(hit))
+            } else {
+                cellSet(cur, off + 32)
+            }
+        };
+        if (cellGet(found) >= 0) cellGet(found)
+        else if (cellGet(cur) + 16 <= len) {
+            let off = cellGet(cur);
+            let v16: U8x16 = simdLoadStr(src, off);
+            let hit = matchByteSet16(bs, v16);
+            if (reduceBitOr(maskRaw(hit)) != 0) off + firstTrue(hit)
+            else scanByteSetUntilScalar(src, len, bs, off + 16)
+        } else scanByteSetUntilScalar(src, len, bs, cellGet(cur))
+    }
+
+/// Consume zero or more bytes in `bs` at 32 bytes/iter via hardware SIMD LUTs, returning an O(1) slice.
+pub def takeWhileByteSet(bs: SimdByteSet): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetWhileSimd(s.src, s.len, bs, start);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
+    }
+
+/// Consume one or more bytes in `bs` at 32 bytes/iter via hardware SIMD LUTs, returning an O(1) slice.
+pub def takeWhile1ByteSet(bs: SimdByteSet, expected: String): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetWhileSimd(s.src, s.len, bs, start);
+        if (end == start) byteFail(s, expected)
+        else {
+            cellSet(s.pos, end);
+            Ok(ptrSliceFromStr(s.src, start, end - start))
+        }
+    }
+
+/// Skip zero or more bytes in `bs` at 32 bytes/iter (zero allocation).
+pub def skipWhileByteSet(bs: SimdByteSet): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetWhileSimd(s.src, s.len, bs, start);
+        if (end != start) cellSet(s.pos, end) else ();
+        Ok(())
+    }
+
+/// Skip one or more bytes in `bs` at 32 bytes/iter (zero allocation).
+pub def skipWhile1ByteSet(bs: SimdByteSet, expected: String): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetWhileSimd(s.src, s.len, bs, start);
+        if (end == start) byteFail(s, expected)
+        else {
+            cellSet(s.pos, end);
+            Ok(())
+        }
+    }
+
+/// Consume bytes until any byte in `bs` (not consumed) or EOF at 32 bytes/iter, returning an O(1) slice.
+pub def takeUntilByteSet(bs: SimdByteSet): ByteParser String =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetUntilSimd(s.src, s.len, bs, start);
+        cellSet(s.pos, end);
+        Ok(ptrSliceFromStr(s.src, start, end - start))
+    }
+
+/// Skip bytes until any byte in `bs` (not consumed) or EOF at 32 bytes/iter (zero allocation).
+pub def skipUntilByteSet(bs: SimdByteSet): ByteParser Void =
+    (s: ByteCursor) -> {
+        let start = cellGet(s.pos);
+        let end = scanByteSetUntilSimd(s.src, s.len, bs, start);
+        if (end != start) cellSet(s.pos, end) else ();
+        Ok(())
+    }
+
+/// Build a precomputed SIMD `takeWhileByteSet` parser matching any byte in `chars`.
+pub def takeWhileChars(chars: String): ByteParser String = takeWhileByteSet(byteSetFromStr(chars))
+
+/// Build a precomputed SIMD `takeWhile1ByteSet` parser matching one or more bytes in `chars`.
+pub def takeWhile1Chars(chars: String, expected: String): ByteParser String =
+    takeWhile1ByteSet(byteSetFromStr(chars), expected)

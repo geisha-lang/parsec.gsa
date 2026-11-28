@@ -17,13 +17,14 @@ use parsec.{
     parse, parseNamed, parsePartial, parseRecovering,
     parseTokens, parseTokensRecovering,
     formatParseError, formatParseErrors,
-    ok, fail, failAt, map, value, pair, preceded, terminated, between, delimited,
+    ok, fail, failAt, failSpan, map, value, pair, preceded, terminated, between, delimited,
     commit, cut, orElse, (<|>), choice, backtrack, opt, optOr,
     peek, notFollowedBy, hadNewline, sameLine, mark, spanFrom,
     spanOf, spanned, mapWithSpan, label, withHint, expect, verify, filterMap,
     lazy, fix,
     many, many1, manyVec, many1Vec, manyUntilVec, skipMany, skipMany1,
     sepBy, sepBy1, sepByVec, sepBy1Vec, sepEndBy, sepEndBy1, sepEndByVec, sepEndBy1Vec,
+    sepEndByUntil, sepEndByUntilVec,
     foldMany, foldSepBy, count, countVec, chainl1, chainr1,
     pratt, prattInfix, prattPostfix, prattPrec, recover,
     peekTok, peekTokKind, atTok, atTokIf, peekNthTok, bumpTok, pushToken,
@@ -956,6 +957,72 @@ def main(): Void = {
     match parse(failAtP, "abcd") {
         Ok(_) -> assertEqStr("failAt_col", "Err", "Ok"),
         Err(e) -> assertEqStr("failAt_col", "2", intToStr(e.col)),
+    };
+
+    // (h) v0.2.2 regression checks: `failSpan` `[start, end)` + `nearText`, `TokCursor.curMoved` on equal-length `pushed` stack, & `sameLine` at EOF
+    let failSpanP: ByteParser Int = (s: ByteCursor) -> {
+        let _ = takeUntilByte(59)(s)?;
+        failSpan(s, spanNew(4, 15), "!integer literal '-2147483649' out of range", "use Int64")
+    };
+    match parse(failSpanP, "x = -2147483649") {
+        Ok(_) -> assertEqStr("failSpan_range", "Err", "Ok"),
+        Err(e) -> {
+            assertEqStr("failSpan_offset", "4:15", intToStr(e.offset) + ":" + intToStr(e.endOffset));
+            assertEqStr("failSpan_near", "-2147483649", e.nearText)
+        },
+    };
+    match tokenize(lexMiniToken, "//", "split.gsa", "abc") {
+        Err(e) -> assertEqStr("split_tokenize", "ok", formatParseError(e)),
+        Ok(stoks) -> {
+            let splitOne = (s: TokCursor MiniTok) -> {
+                let e = bumpTok(s)?;
+                match e.kind {
+                    TkIdent(w) ->
+                        if (w == "abc") {
+                            pushToken(s, TokEntry {
+                                kind: TkIdent("bc"),
+                                span: Span { fileId: 0, start: 1, end: 3 },
+                                hadNewline: false,
+                            });
+                            Ok("abc")
+                        } else Ok(w),
+                    _ -> fail("ident")(s),
+                }
+            };
+            let splitScenario = (s: TokCursor MiniTok) -> {
+                let raw = bumpTok(s)?;
+                pushToken(s, raw);
+                let items = many(splitOne)(s)?;
+                let eofSame = sameLine(ok(77), "same line")(s)?;
+                Ok(intToStr(listLen(items)) + ":" + intToStr(eofSame))
+            };
+            match parseTokens(splitScenario, "abc", stoks, "split.gsa", describeMiniTok) {
+                Ok(summary) -> assertEqStr("tok_curMoved_and_eof_sameLine", "2:77", summary),
+                Err(e) -> assertEqStr("tok_curMoved_and_eof_sameLine", "2:77", formatParseError(e)),
+            }
+        },
+    };
+    let bracketInts: ByteParser (List Int) = (s: ByteCursor) -> {
+        eatChar(s, '[')?;
+        commit(s);
+        let (xs, _) = sepEndByUntil(lexeme(decInt), lexeme(skipChar(',')), lexeme(char(']')))(s)?;
+        Ok(xs)
+    };
+    match parse(bracketInts, "[10, 20, ]") {
+        Ok(xs) -> assertEqStr("sepEndByUntil_trailing", "2", intToStr(listLen(xs))),
+        Err(e) -> assertEqStr("sepEndByUntil_trailing", "Ok", formatParseError(e)),
+    };
+    match parse(bracketInts, "[,]") {
+        Ok(_) -> assertEqStr("sepEndByUntil_lone_comma", "Err", "Ok"),
+        Err(e) -> assertEqStr("sepEndByUntil_lone_comma", "integer", e.expected),
+    };
+    match parse(bracketInts, "[10, +]") {
+        Ok(_) -> assertEqStr("sepEndByUntil_bad_elem", "Err", "Ok"),
+        Err(e) -> assertEqStr("sepEndByUntil_bad_elem", "integer", e.expected),
+    };
+    match parse(bracketInts, "[10 20]") {
+        Ok(_) -> assertEqStr("sepEndByUntil_missing_sep", "Err", "Ok"),
+        Err(e) -> assertEqStr("sepEndByUntil_missing_sep", "']'", e.expected),
     };
 
     printLn("parsec v0.2 spec: all assertions passed!")
