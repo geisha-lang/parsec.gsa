@@ -14,19 +14,18 @@ use std.simd.{
     SimdByteSet, byteSetFromStr, byteSetContains, matchByteSet16, matchByteSet32
 }
 use parsec.core.{
-    Span, ParseFail, ParseError, SpanCtx, CursorCtx, Cursor, Parser, TokEntry,
-    newSpanCtx, newCursorCtx, ctxSetNl, curFailAt,
+    Span, ParseFail, ParseError, CursorCtx, Cursor, Parser, TokEntry,
+    newCursorCtx, ctxSetNl, curFailAt,
     describeFoundByte, extractNearByte, finishErrorFor, drainDiags
 }
 
-/// Mutable byte-level cursor over a UTF-8 / ASCII `String` (40B unboxed).
+/// Mutable byte-level cursor over a UTF-8 / ASCII `String` (32B unboxed, 2 nursery cells).
 pub data ByteCursor {
     ByteCursor {
         src: String,
         len: Int,
         pos: Cell Int,
         ctx: Cell CursorCtx,
-        spanCtx: Cell SpanCtx,
     },
 }
 
@@ -59,7 +58,6 @@ pub instance Cursor ByteCursor (Int, Bool) {
         if (i < s.len) cellSet(s.pos, i + 1) else ()
     }
     def curCtx(s: ByteCursor): Cell CursorCtx = s.ctx
-    def curSpanCtx(s: ByteCursor): Cell SpanCtx = s.spanCtx
     def curDescribeAt(s: ByteCursor, offset: Int): (Int, String, String, String) = {
         let endOff = if (offset < s.len) offset + 1 else s.len;
         let found = describeFoundByte(s.src, s.len, offset);
@@ -74,7 +72,6 @@ pub def newByteCursor(src: String, source: String, fileId: Int): ByteCursor = By
     len: strLen(src),
     pos: cellNew(0),
     ctx: newCursorCtx(source, fileId),
-    spanCtx: newSpanCtx(),
 }
 
 pub def parseNamed(p: ByteParser a, source: String, src: String): Result a ParseError = {
