@@ -2,7 +2,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen}
 use std.vec.{Vec, vecLen, vecGetOr}
-use std.buf.{bufNew, bufPushStr, bufToString}
+use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
 use std.str.{intToStr, i64ToStr, strContains, parseInt64, parseFloat}
 use std.char.{isDigitByte, isIdentStartByte}
 use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
@@ -11,7 +11,8 @@ use parsec.{
     Parser, ByteParser, TokParser, ByteCursor, TokEntry, TokCursor,
     Span, Spanned, ParseFail, ParseError, CursorCtx, InfixInfo,
     spanNew, spanFile, unionSpan,
-    newByteCursor, newTokCursor, finishErrorFor,
+    curSave, curRestore, curOffset,
+    newByteCursor, newTokCursor, newTokCursorLazy, finishErrorFor,
     byteSrc, byteLen, bytePos, byteSetPos, bytePeek, byteFail,
     eatChar, eatTag, eatSymbol, expectSymbol, lex,
     skipTrivia, tokenize,
@@ -1072,6 +1073,62 @@ def main(): Void = {
         Ok(n) -> assertEqStr("sepEndByUntilVec_item_commit", "err@2", intToStr(n)),
         Err(e) -> assertEqStr("sepEndByUntilVec_item_commit", "err@2", "err@" + intToStr(e.offset)),
     };
+
+    // (j) v0.2.4 regression checks:
+    //     1. Exact `TokCursor.lastEnd: Cell Int` & `curSave` `(Int, Int, List (TokEntry t))` signature compatibility
+    //     2. `failSpan` leaves `CursorCtx.errExpected`/`furthestExpected` untouched & plain `fail` preserves arbitrary control-byte labels
+    //     3. `newTokCursorLazy` fetches tokens strictly on demand without upfront array copies
+    let compatEnt = TokEntry { kind: "word", span: spanNew(0, 4), hadNewline: false };
+    let compatCur = newTokCursor("word", arrayFreeze(arrayNew(1, compatEnt)), "file", 1, (x: String) -> x);
+    let explicitSnap: (Int, Int, List (TokEntry String)) = curSave(compatCur);
+    let _ = bumpTok(compatCur);
+    let lastEndInt: Int = cellGet(compatCur.lastEnd);
+    assertEqStr("tok_lastEnd_cell_int", "4", intToStr(lastEndInt));
+    curRestore(compatCur, explicitSnap);
+    assertEqStr("tok_explicit_snap_restore", "0", intToStr(curOffset(compatCur)));
+
+    let spanDiagCur = newByteCursor("word", "f", 1);
+    let _: Result Int ParseFail = failSpan(spanDiagCur, spanFile(1, 0, 2), "identifier", "");
+    let spanDiagState = cellGet(spanDiagCur.ctx);
+    assertEqStr("ctx_errExpected_untouched", "identifier:10", spanDiagState.errExpected + ":" + intToStr(strLen(spanDiagState.errExpected)));
+    assertEqStr("ctx_furthestExpected_untouched", "identifier:10", spanDiagState.furthestExpected + ":" + intToStr(strLen(spanDiagState.furthestExpected)));
+
+    let rawCtrlBuf = bufNew();
+    bufPushByte(rawCtrlBuf, 31);
+    bufPushByte(rawCtrlBuf, 29);
+    bufPushStr(rawCtrlBuf, "2");
+    bufPushByte(rawCtrlBuf, 31);
+    bufPushStr(rawCtrlBuf, "identifier");
+    let rawCtrlLabel = bufToString(rawCtrlBuf);
+    let plainFailCur = newByteCursor("word", "f", 1);
+    let _: Result Int ParseFail = fail(rawCtrlLabel)(plainFailCur);
+    let plainFailErr = finishErrorFor(plainFailCur);
+    assertEqStr(
+        "plain_fail_preserves_ctrl_label",
+        "yes:1",
+        (if (plainFailErr.expected == rawCtrlLabel) "yes" else "no") + ":" + intToStr(plainFailErr.endOffset)
+    );
+
+    let lazyReads = cellNew(0);
+    let lazyCur = newTokCursorLazy(
+        "",
+        1000,
+        4000,
+        (idx: Int) -> {
+            cellSet(lazyReads, cellGet(lazyReads) + 1);
+            TokEntry {
+                kind: "t" + intToStr(idx),
+                span: spanFile(1, idx * 4, idx * 4 + 3),
+                hadNewline: idx > 0,
+            }
+        },
+        "lazy.gsa",
+        1,
+        (x: String) -> x
+    );
+    let _ = bumpTok(lazyCur);
+    let _ = bumpTok(lazyCur);
+    assertEqStr("lazy_tok_cursor_reads", "8:4", intToStr(curOffset(lazyCur)) + ":" + intToStr(cellGet(lazyReads)));
 
     printLn("parsec v0.2 spec: all assertions passed!")
 }
