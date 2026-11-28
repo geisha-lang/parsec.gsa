@@ -610,42 +610,47 @@ verified def scanWhileLoop(src: String, len: Int, pred: Int -> Bool, i: Int): In
 
 def scanWhileCursor(s: ByteCursor, pred: Int -> Bool, start: Int): Int =
     if (start < 0) {
-        cellSet(s.pos, 0);
-        scanWhileCursor(s, pred, 0)
+        if (start > 0) scanWhileCursor(s, pred, start) else start
     } else {
         let src = s.src;
         let len = s.len;
         if (start >= len) start
         else {
-            let doneCell = cellNew(false);
-            while (!cellGet(doneCell) && cellGet(s.pos) < len) {
-                let p = cellGet(s.pos);
+            let sOff = cellGet(s.pos);
+            let z = sOff - sOff;
+            let posCell = cellNew(start);
+            while (cellGet(posCell) >= 0 && cellGet(posCell) < len) {
+                let p = cellGet(posCell) + z;
                 if (p >= 0 && len >= 16 && p <= len - 16) {
-                    if (!pred(strByteAt(src, p))) { cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 1))) { cellSet(s.pos, p + 1); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 2))) { cellSet(s.pos, p + 2); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 3))) { cellSet(s.pos, p + 3); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 4))) { cellSet(s.pos, p + 4); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 5))) { cellSet(s.pos, p + 5); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 6))) { cellSet(s.pos, p + 6); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 7))) { cellSet(s.pos, p + 7); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 8))) { cellSet(s.pos, p + 8); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 9))) { cellSet(s.pos, p + 9); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 10))) { cellSet(s.pos, p + 10); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 11))) { cellSet(s.pos, p + 11); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 12))) { cellSet(s.pos, p + 12); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 13))) { cellSet(s.pos, p + 13); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 14))) { cellSet(s.pos, p + 14); cellSet(doneCell, true) }
-                    else if (!pred(strByteAt(src, p + 15))) { cellSet(s.pos, p + 15); cellSet(doneCell, true) }
-                    else cellSet(s.pos, p + 16)
+                    if (!pred(strByteAt(src, p))) cellSet(posCell, -(p + 1))
+                    else if (!pred(strByteAt(src, p + 1))) cellSet(posCell, -(p + 2))
+                    else if (!pred(strByteAt(src, p + 2))) cellSet(posCell, -(p + 3))
+                    else if (!pred(strByteAt(src, p + 3))) cellSet(posCell, -(p + 4))
+                    else if (!pred(strByteAt(src, p + 4))) cellSet(posCell, -(p + 5))
+                    else if (!pred(strByteAt(src, p + 5))) cellSet(posCell, -(p + 6))
+                    else if (!pred(strByteAt(src, p + 6))) cellSet(posCell, -(p + 7))
+                    else if (!pred(strByteAt(src, p + 7))) cellSet(posCell, -(p + 8))
+                    else if (!pred(strByteAt(src, p + 8))) cellSet(posCell, -(p + 9))
+                    else if (!pred(strByteAt(src, p + 9))) cellSet(posCell, -(p + 10))
+                    else if (!pred(strByteAt(src, p + 10))) cellSet(posCell, -(p + 11))
+                    else if (!pred(strByteAt(src, p + 11))) cellSet(posCell, -(p + 12))
+                    else if (!pred(strByteAt(src, p + 12))) cellSet(posCell, -(p + 13))
+                    else if (!pred(strByteAt(src, p + 13))) cellSet(posCell, -(p + 14))
+                    else if (!pred(strByteAt(src, p + 14))) cellSet(posCell, -(p + 15))
+                    else if (!pred(strByteAt(src, p + 15))) cellSet(posCell, -(p + 16))
+                    else cellSet(posCell, p + 16)
                 } else if (p >= 0 && p < len) {
-                    if (pred(strByteAt(src, p))) cellSet(s.pos, p + 1)
-                    else cellSet(doneCell, true)
+                    if (pred(strByteAt(src, p))) cellSet(posCell, p + 1)
+                    else cellSet(posCell, -(p + 1))
                 } else {
-                    cellSet(doneCell, true)
+                    cellSet(posCell, len)
                 }
             };
-            cellGet(s.pos)
+            let r = cellGet(posCell);
+            if (r < 0) {
+                let stop = -(r + 1);
+                if (stop >= start && stop <= len) stop else len
+            } else if (r >= start && r <= len) r else len
         }
     }
 
