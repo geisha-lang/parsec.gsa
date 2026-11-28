@@ -82,36 +82,48 @@ def makeByteAux(errEnd: Int, furthestEnd: Int, diagsRev: List ParseError): Curso
         }
     } else AuxState(errEnd, furthestEnd, diagsRev, AuxNil)
 
+def byteCandidateBeats(
+    newPos: Int,
+    newHint: String,
+    newEnd: Int,
+    prevPos: Int,
+    prevHint: String,
+    prevEnd: Int
+): Bool =
+    if (newPos < 0) false
+    else if (prevPos < 0 || newPos > prevPos) true
+    else if (newPos < prevPos) false
+    else {
+        let newHasH = strLen(newHint) > 0;
+        let prevHasH = strLen(prevHint) > 0;
+        if (newHasH != prevHasH) newHasH
+        else newEnd >= prevEnd
+    }
+
 def syncBareByteFail(s: ByteCursor, fail: ParseFail): Void = {
     let ParseFail(rawOff) = fail;
     let off = if (rawOff < 0) 0 else rawOff;
     let m = cellGet(s.ctx);
-    let errEnd = ctxErrEnd(m);
-    let furthestEnd = ctxFurthestEnd(m);
-    let diagsRev = ctxDiagsRev(m);
-    let noErrRecorded =
-        m.errPos < 0
-        || (m.furthestPos < 0 && m.errPos == 0 && m.errExpected == "valid input" && strLen(m.errHint) == 0 && errEnd < 0);
-    let nextErrPos = if (noErrRecorded) off else m.errPos;
-    let nextErrExp = if (noErrRecorded) "valid input" else m.errExpected;
-    let nextErrHint = if (noErrRecorded) "" else m.errHint;
-    let nextErrEnd = if (noErrRecorded) -1 else errEnd;
-    let promoteF = m.furthestPos < 0 || (noErrRecorded && off > m.furthestPos);
-    if (noErrRecorded || promoteF) {
+    if (m.errPos >= 0 && rawOff == m.errPos) ()
+    else {
+        let prevFurthestEnd = ctxFurthestEnd(m);
+        let diagsRev = ctxDiagsRev(m);
+        let updateFurthest = byteCandidateBeats(off, "", -1, m.furthestPos, m.furthestHint, prevFurthestEnd);
+        let nextFe = if (updateFurthest) -1 else prevFurthestEnd;
         cellSet(s.ctx, CursorCtx {
             fileId: m.fileId,
             committed: m.committed,
             nl: m.nl,
-            errPos: nextErrPos,
-            furthestPos: if (promoteF) off else m.furthestPos,
+            errPos: off,
+            furthestPos: if (updateFurthest) off else m.furthestPos,
             sourceName: m.sourceName,
-            errExpected: nextErrExp,
-            errHint: nextErrHint,
-            furthestExpected: if (promoteF) "valid input" else m.furthestExpected,
-            furthestHint: if (promoteF) "" else m.furthestHint,
-            aux: makeByteAux(nextErrEnd, if (promoteF) -1 else furthestEnd, diagsRev),
+            errExpected: "valid input",
+            errHint: "",
+            furthestExpected: if (updateFurthest) "valid input" else m.furthestExpected,
+            furthestHint: if (updateFurthest) "" else m.furthestHint,
+            aux: makeByteAux(-1, nextFe, diagsRev),
         })
-    } else ()
+    }
 }
 
 pub def parseNamed(p: ByteParser a, source: String, src: String): Result a ParseError = {
@@ -809,7 +821,10 @@ def tokenizeLoop(
                     tokenizeLoop(s, tokP, skipTriviaFn, fileId, out)
                 }
             },
-            Err(_) -> Err(finishErrorFor(s)),
+            Err(e) -> {
+                syncBareByteFail(s, e);
+                Err(finishErrorFor(s))
+            },
         }
     }
 }

@@ -21,7 +21,7 @@ use parsec.{
     parse, parseNamed, parsePartial, parseRecovering,
     parseTokens, parseTokensRecovering,
     formatParseError, formatParseErrors,
-    ok, fail, failAt, failSpan, map, value, pair, preceded, terminated, between, delimited,
+    ok, fail, failHint, failAt, failSpan, map, value, pair, preceded, terminated, between, delimited,
     commit, cut, orElse, (<|>), choice, backtrack, opt, optOr,
     peek, notFollowedBy, hadNewline, sameLine, mark, spanFrom,
     spanOf, spanned, mapWithSpan, label, withHint, expect, verify, filterMap,
@@ -1419,6 +1419,29 @@ def main(): Void = {
     assertEqStr("raw_after_a_expect", "digit:1:2:!:use 0-9", runRaw(preceded(skipChar('a'), localNaked)));
     assertEqStr("raw_committed_rhs_expect", "digit:1:2:!:use 0-9", runRaw(backtrack(prevCmd) <|> preceded(skipChar('a'), cut(localNaked))));
     assertEqStr("raw_committed_rhs_unwrapped", "valid input:1:2:!:", runRaw(backtrack(prevCmd) <|> preceded(skipChar('a'), cut(nakedByte))));
+
+    //     5. Bare/peek failures participate in choice/<|>/opt/many/recover candidate merging & never expose swallowed probe `err*`
+    let peekAt1: ByteParser Int = value(7, preceded(skipChar('a'), peek(char('9'))));
+    assertEqStr("builtin_peek_plain", "valid input:1:2:!:", runRaw(peekAt1));
+    assertEqStr("builtin_peek_choice1", "valid input:1:2:!:", runRaw(choice([peekAt1])));
+    assertEqStr("builtin_peek_orElse_lhs", "valid input:1:2:!:", runRaw(peekAt1 <|> failHint("at start", "leftover")));
+    assertEqStr("builtin_peek_opt_before", "valid input:1:2:!:", runRaw(preceded(opt(char('z')), peekAt1)));
+    assertEqStr("builtin_peek_opt_cut", "valid input:1:2:!:", runRaw(preceded(opt(char('z')), cut(peekAt1))));
+    assertEqStr("builtin_peek_label_opt", "valid input:1:2:!:", runRaw(label(preceded(opt(char('z')), peekAt1), "at start only")));
+    let localWinP: ByteParser Int = failHint("prefix", "start") <|> peekAt1;
+    assertEqStr("local_winner_plain", "valid input:1:2:!:", runRaw(localWinP));
+    assertEqStr("local_winner_label", "valid input:1:2:!:", runRaw(label(localWinP, "entry")));
+    assertEqStr("local_winner_hint", "valid input:1:2:!:", runRaw(withHint(localWinP, "entry only")));
+    assertEqStr("local_winner_expect", "valid input:1:2:!:", runRaw((q: ByteCursor) -> expect(q, localWinP, "entry", "entry only")));
+    assertEqStr("local_winner_delimited", "valid input:1:2:!:", runRaw(delimited(ok(0), localWinP, ok(1), "entry close")));
+    let recoThenCutRaw: ByteParser Int = preceded(
+        recover(preceded(skipChar('a'), failHint("bad", "H")), skipChar(';'), (_: Span) -> 9),
+        cut(nakedByte)
+    );
+    match parseNamed(recoThenCutRaw, "doc", "a!;z") {
+        Ok(_) -> assertEqStr("recover_then_cut_bare", "valid input:3:4:z:", "ok"),
+        Err(e) -> assertEqStr("recover_then_cut_bare", "valid input:3:4:z:", e.expected + ":" + intToStr(e.offset) + ":" + intToStr(e.endOffset) + ":" + e.nearText + ":" + e.hint),
+    };
 
     printLn("parsec v0.3 spec: all assertions passed!")
 }
