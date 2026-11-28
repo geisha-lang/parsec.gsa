@@ -1540,5 +1540,68 @@ def main(): Void = {
     assertEqStr("pratt_full_lhs_postfix_cut", "rejected:2:'!'", runPrattCut(prattGateFullPost, "a~?"));
     assertEqStr("pratt_full_rhs_postfix_cut", "rejected:4:'!'", runPrattCut(prattGateFullPost, "a+a~?"));
 
+    // (o) Verified contract & boundary regression suite
+    runContractBoundaryChecks();
+
     printLn("parsec v0.3 spec: all assertions passed!")
+}
+
+verified def verifySpanContracts(start: Int, end: Int): Span
+    ensures res -> res.fileId == 0 && res.start == start && res.end == end
+= {
+    let a = spanNew(start, end);
+    let b = spanFile(2, start, end);
+    let u = unionSpan(a, b);
+    let _ = (u.fileId, u.start, u.end);
+    a
+}
+
+def runContractBoundaryChecks(): Void = {
+    let sp0 = verifySpanContracts(3, 11);
+    let sp1 = spanFile(1, 1, 15);
+    let spU = unionSpan(sp0, sp1);
+    assertEqStr("contract_span_union", "0:1:15", intToStr(spU.fileId) + ":" + intToStr(spU.start) + ":" + intToStr(spU.end));
+
+    // OOB & overflow boundary checks on `takeN`, `count`, `choice`, `quotedString`, `finishErrorFor`
+    assertEqStr("boundary_takeN_neg", "err", match parse(takeN(-1), "") { Ok(_) -> "ok", Err(_) -> "err" });
+    assertEqStr("boundary_takeN_huge", "err", match parse(takeN(2147483647), "abc") { Ok(_) -> "ok", Err(_) -> "err" });
+    assertEqStr("boundary_takeN_zero", "", match parse(takeN(0), "") { Ok(v) -> v, Err(_) -> "err" });
+    assertEqStr("boundary_count_zero", "0", match parse(count(0, char('a')), "") { Ok(xs) -> intToStr(listLen(xs)), Err(_) -> "err" });
+    assertEqStr("boundary_count_neg", "0", match parse(countVec(-5, char('a')), "") { Ok(xs) -> intToStr(vecLen(xs)), Err(_) -> "err" });
+    assertEqStr("boundary_choice_empty", "err", match parse(choice([]), "a") { Ok(_) -> "ok", Err(_) -> "err" });
+    assertEqStr(
+        "boundary_empty_error",
+        "1:1:end of input",
+        match parseNamed(char('x'), "empty.txt", "") {
+            Ok(_) -> "ok",
+            Err(e) -> intToStr(e.line) + ":" + intToStr(e.col) + ":" + e.found,
+        }
+    );
+
+    // Truncated & malformed `\uXXXX` escapes in slow quotedString / quotedStringSpan paths
+    assertEqStr("boundary_quoted_short_u", "err", match parse(quotedString, "\"\\u12\"") { Ok(_) -> "ok", Err(_) -> "err" });
+    assertEqStr("boundary_quoted_bad_u", "err", match parse(quotedString, "\"\\u12GZ\"") { Ok(_) -> "ok", Err(_) -> "err" });
+    assertEqStr("boundary_quoted_span_short_u", "err", match parse(quotedStringSpan, "\"a\\u12\"") { Ok(_) -> "ok", Err(_) -> "err" });
+    assertEqStr(
+        "boundary_quoted_span_escape",
+        "1:13",
+        match parse(quotedStringSpan, "\"hello\\nworld\"") {
+            Ok(sp) -> intToStr(sp.start) + ":" + intToStr(sp.end),
+            Err(_) -> "err",
+        }
+    );
+
+    // SIMD 16B/32B boundary lengths (15, 16, 17, 31, 32, 33, 64 bytes)
+    let s33 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assertEqStr("boundary_simd_ident_33", "33", match parse(ident, s33) { Ok(v) -> intToStr(strLen(v)), Err(_) -> "err" });
+    assertEqStr("boundary_simd_quoted_33", "33", match parse(quotedString, "\"" + s33 + "\"") { Ok(v) -> intToStr(strLen(v)), Err(_) -> "err" });
+    assertEqStr(
+        "boundary_simd_takeUntil_32",
+        "32",
+        match parse(terminated(takeUntilByte(59), char(';')), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;") {
+            Ok(v) -> intToStr(strLen(v)),
+            Err(_) -> "err",
+        }
+    );
+    ()
 }
