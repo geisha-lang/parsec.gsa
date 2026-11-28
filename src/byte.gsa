@@ -14,18 +14,19 @@ use std.simd.{
     SimdByteSet, byteSetFromStr, byteSetContains, matchByteSet16, matchByteSet32
 }
 use parsec.core.{
-    Span, ParseFail, ParseError, CursorCtx, Cursor, Parser, TokEntry,
-    newCursorCtx, ctxSetNl, ctxFailAt,
+    Span, ParseFail, ParseError, SpanCtx, CursorCtx, Cursor, Parser, TokEntry,
+    newSpanCtx, newCursorCtx, ctxSetNl, curFailAt,
     describeFoundByte, extractNearByte, finishErrorFor, drainDiags
 }
 
-/// Mutable byte-level cursor over a UTF-8 / ASCII `String` (32B unboxed, 2 nursery cells).
+/// Mutable byte-level cursor over a UTF-8 / ASCII `String` (40B unboxed).
 pub data ByteCursor {
     ByteCursor {
         src: String,
         len: Int,
         pos: Cell Int,
         ctx: Cell CursorCtx,
+        spanCtx: Cell SpanCtx,
     },
 }
 
@@ -58,6 +59,7 @@ pub instance Cursor ByteCursor (Int, Bool) {
         if (i < s.len) cellSet(s.pos, i + 1) else ()
     }
     def curCtx(s: ByteCursor): Cell CursorCtx = s.ctx
+    def curSpanCtx(s: ByteCursor): Cell SpanCtx = s.spanCtx
     def curDescribeAt(s: ByteCursor, offset: Int): (Int, String, String, String) = {
         let endOff = if (offset < s.len) offset + 1 else s.len;
         let found = describeFoundByte(s.src, s.len, offset);
@@ -72,6 +74,7 @@ pub def newByteCursor(src: String, source: String, fileId: Int): ByteCursor = By
     len: strLen(src),
     pos: cellNew(0),
     ctx: newCursorCtx(source, fileId),
+    spanCtx: newSpanCtx(),
 }
 
 pub def parseNamed(p: ByteParser a, source: String, src: String): Result a ParseError = {
@@ -80,7 +83,7 @@ pub def parseNamed(p: ByteParser a, source: String, src: String): Result a Parse
         Ok(v) -> {
             if (cellGet(s.pos) == s.len) Ok(v)
             else {
-                let _: Result Void ParseFail = ctxFailAt(s.ctx, cellGet(s.pos), "end of input", "");
+                let _: Result Void ParseFail = curFailAt(s, cellGet(s.pos), "end of input", "");
                 Err(finishErrorFor(s))
             }
         },
@@ -108,7 +111,7 @@ pub def parseRecovering(p: ByteParser a, source: String, src: String): (Option a
         Ok(v) -> {
             let errs = drainDiags(s);
             if (cellGet(s.pos) != s.len) {
-                let _: Result Void ParseFail = ctxFailAt(s.ctx, cellGet(s.pos), "end of input", "");
+                let _: Result Void ParseFail = curFailAt(s, cellGet(s.pos), "end of input", "");
                 vecPush(errs, finishErrorFor(s))
             } else ();
             (Some(v), errs)
@@ -155,15 +158,15 @@ pub def byteBump(s: ByteCursor): Int = {
 
 /// Record a failure at `bytePos(s)` and return `Err(ParseFail(pos))`.
 pub def byteFail(s: ByteCursor, expected: String): Result a ParseFail =
-    ctxFailAt(s.ctx, cellGet(s.pos), expected, "")
+    curFailAt(s, cellGet(s.pos), expected, "")
 
 /// Record a failure with `hint` at `bytePos(s)` and return `Err(ParseFail(pos))`.
 pub def byteFailHint(s: ByteCursor, expected: String, hint: String): Result a ParseFail =
-    ctxFailAt(s.ctx, cellGet(s.pos), expected, hint)
+    curFailAt(s, cellGet(s.pos), expected, hint)
 
 /// Record a failure at an explicit byte `offset` and return `Err(ParseFail(offset))`.
 pub def byteFailAt(s: ByteCursor, offset: Int, expected: String): Result a ParseFail =
-    ctxFailAt(s.ctx, offset, expected, "")
+    curFailAt(s, offset, expected, "")
 
 def byteLabel(b: Int): String =
     if (b == 10) "'\\n'"
@@ -189,7 +192,7 @@ pub def eatByte(s: ByteCursor, b: Int, expected: String): Result Void ParseFail 
     if (i < s.len && strByteAt(s.src, i) == b) {
         cellSet(s.pos, i + 1);
         Ok(())
-    } else ctxFailAt(s.ctx, i, expected, "")
+    } else curFailAt(s, i, expected, "")
 }
 
 /// Direct-style step: consume exact byte `b` or fail with `expected` + `hint`.
@@ -198,7 +201,7 @@ pub def expectByte(s: ByteCursor, b: Int, expected: String, hint: String): Resul
     if (i < s.len && strByteAt(s.src, i) == b) {
         cellSet(s.pos, i + 1);
         Ok(())
-    } else ctxFailAt(s.ctx, i, expected, hint)
+    } else curFailAt(s, i, expected, hint)
 }
 
 /// Direct-style step: consume exact `Char` `c` (zero closure allocation).
@@ -208,7 +211,7 @@ pub def eatChar(s: ByteCursor, c: Char): Result Void ParseFail = {
     if (i < s.len && strByteAt(s.src, i) == b) {
         cellSet(s.pos, i + 1);
         Ok(())
-    } else ctxFailAt(s.ctx, i, byteLabel(b), "")
+    } else curFailAt(s, i, byteLabel(b), "")
 }
 
 /// Direct-style step: consume exact `Char` `c` or fail with `hint`.
@@ -218,7 +221,7 @@ pub def expectChar(s: ByteCursor, c: Char, hint: String): Result Void ParseFail 
     if (i < s.len && strByteAt(s.src, i) == b) {
         cellSet(s.pos, i + 1);
         Ok(())
-    } else ctxFailAt(s.ctx, i, byteLabel(b), hint)
+    } else curFailAt(s, i, byteLabel(b), hint)
 }
 
 /// Direct-style step: consume exact string `lit` (zero closure allocation).
@@ -228,7 +231,7 @@ pub def eatTag(s: ByteCursor, lit: String): Result Void ParseFail = {
     if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
         cellSet(s.pos, start + m);
         Ok(())
-    } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", "")
+    } else curFailAt(s, start, "\"" + lit + "\"", "")
 }
 
 // ============================================================================
@@ -751,7 +754,7 @@ def tokenizeLoop(
             Ok(kind) -> {
                 let end = cellGet(s.pos);
                 if (end <= start) {
-                    let _: Result Void ParseFail = ctxFailAt(s.ctx, start, "non-empty token", "");
+                    let _: Result Void ParseFail = curFailAt(s, start, "non-empty token", "");
                     Err(finishErrorFor(s))
                 } else {
                     vecPush(out, TokEntry {
@@ -828,12 +831,12 @@ pub def eatSymbol(s: ByteCursor, lit: String): Result Void ParseFail = {
             cellSet(s.pos, start + 1);
             skipSpacesRaw(s);
             Ok(())
-        } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", "")
+        } else curFailAt(s, start, "\"" + lit + "\"", "")
     } else if (start + m <= s.len && matchTagLoop(s.src, start, lit, m, 0)) {
         cellSet(s.pos, start + m);
         skipSpacesRaw(s);
         Ok(())
-    } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", "")
+    } else curFailAt(s, start, "\"" + lit + "\"", "")
 }
 
 /// Direct-style step: match `lit` + trailing ASCII whitespace, attaching `hint` on mismatch.
@@ -844,7 +847,7 @@ pub def expectSymbol(s: ByteCursor, lit: String, hint: String): Result Void Pars
         cellSet(s.pos, start + m);
         skipSpacesRaw(s);
         Ok(())
-    } else ctxFailAt(s.ctx, start, "\"" + lit + "\"", hint)
+    } else curFailAt(s, start, "\"" + lit + "\"", hint)
 }
 
 def scanIdentScalar(src: String, len: Int, i: Int): Int =

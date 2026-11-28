@@ -18,7 +18,7 @@ Zero-dependency, Geisha-native, compiler-grade parser combinator library for Gei
 1. **Zero external dependencies**: keep `geisha.toml` free of `[deps]` so `parsec` stays 100% pure Geisha and builds cleanly across `native`, `wasm32`, `js`, and `ios`.
 2. **Geisha-native direct-style `?` + combinators**:
    - `pub type Parser s a = s -> Result a ParseFail` must remain a transparent function alias over register-unboxed `Result a ParseFail` (no `Mk*` wrappers, no Haskell currying operators `<$>`/`<*>`/`*>`/`<*`/`>>=`; only `<|>` as symbolic choice operator).
-   - Keep structs (`Span`, `CursorCtx`, `ByteCursor`, `TokEntry`, `TokCursor`, `InfixInfo`) within Geisha's `<= 64B` single-constructor unboxing limit.
+   - Keep per-step value & state structs (`Span`, `SpanCtx`, `CursorCtx`, `ByteCursor`, `TokEntry`, `InfixInfo`) within Geisha's `<= 64B` single-constructor unboxing limit.
 3. **O(1) slicing only**: always use `ptrSliceFromStr(src, start, len)` on hot paths — never `strSlice` (which rescans `strlen`).
 4. **Self-TCO register loops**: keep hot repetition (`manyVec`, `sepByVec`, `foldMany`, `pratt*`, `recover`) and scanner loops tail-recursive rather than allocating `Cell`s inside per-token loops.
 
