@@ -7,13 +7,93 @@ use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
 use std.json.{parse as jsonParse}
 use std.control.{(<$>)}
 use std.bench.{bench, blackBox}
+use std.bits.{trailingZeros, prefixXor}
+use std.simd.{
+    U8x32, SimdByteSet, simdLoadStr, simdLoadStrTail, bitmask, (==~), byteSetFromStr, matchByteSet32
+}
 use parsec.{
     Parser, ParseState, mkParser, stateSrc, stateLen, statePos, stateSetPos, stateFail,
     parse, failP, pair, between, fix,
     sepBy, sepByVec, chainl1, byteTable,
     skipByte, skipTag, skipSpaces, lexeme,
-    decInt, quotedString,
+    decInt, quotedString, quotedStringSpan, takeWhile, takeWhileChars,
     (<|>), (<*), (*>), (<$)
+}
+
+def indexJsonStructuralsWithSet(src: String, structSet: SimdByteSet, outOffsets: MutArray Int): Int = {
+    let len = strLen(src);
+    let cap = arrayLen(outOffsets);
+    if (len <= 0 || cap <= 0) 0
+    else {
+        let low32Mask: Int64 = (intToI64(65535) << 16) | intToI64(65535);
+        let even33: Int64 = (intToI64(1) << 32) | (intToI64(0x5555) << 16) | intToI64(0x5555);
+        let odd32: Int64 = (intToI64(0xAAAA) << 16) | intToI64(0xAAAA);
+        let off = cellNew(0);
+        let cnt = cellNew(0);
+        let esc = cellNew(intToI64(0));
+        let inQ = cellNew(0);
+        while (cellGet(off) + 32 <= len) {
+            let curOff = cellGet(off);
+            let escCarry = cellGet(esc);
+            let inQuoteMask = cellGet(inQ);
+            let v32: U8x32 = simdLoadStr(src, curOff);
+            let bsMask32 = bitmask(v32 ==~ '\\');
+            let escaped32 = cellNew(0);
+            let nextEscCarry = cellNew(intToI64(0));
+            if ((bsMask32 | i64ToInt(escCarry)) != 0) {
+                let bsRaw = intToI64(bsMask32) & low32Mask;
+                let b = bsRaw & (~escCarry);
+                let pot = b & (~(b << 1));
+                let evenSeries = ((b + (pot & even33)) ^ b) & odd32;
+                let oddSeries = ((b + (pot & odd32)) ^ b) & even33;
+                let escAndTerm = evenSeries | oddSeries | escCarry;
+                cellSet(escaped32, i64ToInt(escAndTerm & low32Mask));
+                cellSet(nextEscCarry, (escAndTerm >>> 32) & intToI64(1))
+            } else ();
+            let quoteBits = bitmask(v32 ==~ '"') & (~cellGet(escaped32));
+            let quoteRegion = prefixXor(quoteBits) ^ inQuoteMask;
+            let nextInQuote = quoteRegion >> 31;
+            let structBits = cellNew(bitmask(matchByteSet32(structSet, v32)) & (~quoteRegion));
+            while (cellGet(structBits) != 0 && cellGet(cnt) < cap) {
+                let sb = cellGet(structBits);
+                let c = cellGet(cnt);
+                arraySet(outOffsets, c, curOff + trailingZeros(sb));
+                cellSet(structBits, sb & (sb - 1));
+                cellSet(cnt, c + 1)
+            };
+            cellSet(esc, cellGet(nextEscCarry));
+            cellSet(inQ, nextInQuote);
+            cellSet(off, curOff + 32)
+        };
+        let doneOff = cellGet(off);
+        let doneCnt = cellGet(cnt);
+        if (doneOff >= len) doneCnt
+        else {
+            let rem = len - doneOff;
+            let tail32: U8x32 = simdLoadStrTail(src, doneOff, rem);
+            let validMask = (1 << rem) - 1;
+            let doneEsc = cellGet(esc);
+            let bsRaw = intToI64(bitmask(tail32 ==~ '\\')) & low32Mask;
+            let b = bsRaw & (~doneEsc);
+            let pot = b & (~(b << 1));
+            let evenSeries = ((b + (pot & even33)) ^ b) & odd32;
+            let oddSeries = ((b + (pot & odd32)) ^ b) & even33;
+            let escAndTerm = evenSeries | oddSeries | doneEsc;
+            let escaped32 = i64ToInt(escAndTerm & low32Mask);
+            let quoteBits = bitmask(tail32 ==~ '"') & (~escaped32) & validMask;
+            let quoteRegion = prefixXor(quoteBits) ^ cellGet(inQ);
+            let structBits = cellNew(bitmask(matchByteSet32(structSet, tail32)) & (~quoteRegion) & validMask);
+            let outCnt = cellNew(doneCnt);
+            while (cellGet(structBits) != 0 && cellGet(outCnt) < cap) {
+                let sb = cellGet(structBits);
+                let c = cellGet(outCnt);
+                arraySet(outOffsets, c, doneOff + trailingZeros(sb));
+                cellSet(structBits, sb & (sb - 1));
+                cellSet(outCnt, c + 1)
+            };
+            cellGet(outCnt)
+        }
+    }
 }
 
 def scanDigits(src: String, n: Int, i: Int): Int =
@@ -149,6 +229,7 @@ def main(): Void = {
     let strArr = makeStrArray(1000);
     let pArrList = between(skipByte(91), skipByte(93), sepBy(quotedString(), skipByte(44)));
     let pArrVec = between(skipByte(91), skipByte(93), sepByVec(quotedString(), skipByte(44)));
+    let pArrSpanVec = between(skipByte(91), skipByte(93), sepByVec(quotedStringSpan(), skipByte(44)));
     let _ = bench("std.json 1000 strs", () -> {
         let _ = blackBox(jsonParse(blackBox(strArr)));
         ()
@@ -161,15 +242,44 @@ def main(): Void = {
         let _ = blackBox(parse(pArrVec, blackBox(strArr)));
         ()
     });
+    let _ = bench("parsec zero-copy Span Vec 1000 strs", () -> {
+        let _ = blackBox(parse(pArrSpanVec, blackBox(strArr)));
+        ()
+    });
 
     let payload = makeJsonPayload(200);
     let jp = buildJsonParser();
+    let structSet = byteSetFromStr("{}[]:,");
+    let structTape = arrayNewZeroed(strLen(payload));
     let _ = bench("std.json nested 17.8KB", () -> {
         let _ = blackBox(jsonParse(blackBox(payload)));
         ()
     });
     let _ = bench("parsec JSON nested 17.8KB", () -> {
         let _ = blackBox(parse(jp, blackBox(payload)));
+        ()
+    });
+    let _ = bench("parsec SIMD Stage-1 index 17.8KB", () -> {
+        let _ = blackBox(indexJsonStructuralsWithSet(blackBox(payload), structSet, structTape));
+        ()
+    });
+
+    let tokenBuf = bufNew();
+    let ti = cellNew(0);
+    while (cellGet(ti) < 2048) {
+        bufPushStr(tokenBuf, "identifier_token_alpha_01234567");
+        cellSet(ti, cellGet(ti) + 1)
+    };
+    bufPushStr(tokenBuf, "!");
+    let tokenStream64k = bufToString(tokenBuf);
+    let scalarTokP = takeWhile((b) -> (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95);
+    let simdTokP = takeWhileChars("abcdefghijklmnopqrstuvwxyz0123456789_");
+    let _ = bench("parsec scalar takeWhile 64KB", () -> {
+        let _ = blackBox(parse(scalarTokP <* skipByte(33), blackBox(tokenStream64k)));
+        ()
+    });
+    let _ = bench("parsec SIMD takeWhileChars 64KB", () -> {
+        let _ = blackBox(parse(simdTokP <* skipByte(33), blackBox(tokenStream64k)));
         ()
     });
 

@@ -12,7 +12,8 @@ Zero-dependency, high-performance, Geisha-idiomatic parser combinators for `nati
   ```
 - **Extreme performance**:
   - Single-allocation mutable `ParseState` cursor; zero heap allocations on failure paths.
-  - Self-TCO register loops for all repetition (`manyVec`, `sepByVec`, `skipMany`, `foldMany`, `chainl1`, `chainr1`) and byte scanners (`skipSpaces`, `takeWhile`, `tag`, `ident`, `decInt`, `decInt64`, `hexInt`, `floatLit`, `quotedString`).
+  - Hardware SIMD fast paths (`std.simd` 16B/32B `U8x16` / `U8x32` across ARM64 NEON, x86-64 SSE4.2+/AVX2, and Wasm SIMD128) for `quotedString` / `quotedStringSpan`, `ident` / `identSpan`, `skipSpaces` / `skipHorizontalSpaces`, `takeUntilByte` / `skipUntilByte`, and arbitrary 256-byte `SimdByteSet` LUT scanners (`takeWhileByteSet`, `takeWhileChars`, `takeUntilByteSet`).
+  - Self-TCO register loops for all repetition (`manyVec`, `sepByVec`, `skipMany`, `foldMany`, `chainl1`, `chainr1`) and scalar tails (`decInt`, `decInt64`, `hexInt`, `floatLit`).
   - O(1) `ptrSliceFromStr` slicing, pre-boxed `okUnit`/constant `Option` singletons, zero-rebox forwarding in wrapper combinators (`lexeme`, `between`, `<*`, `<|>`, `label`, `cut`, `peek`), and O(1) 128-entry `byteTable` first-byte dispatch.
 - **Escape hatch**: `mkParser` and `state*` cursor accessors let hand-tuned leaf scanners compose seamlessly with algebraic combinators.
 
