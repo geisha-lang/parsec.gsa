@@ -2,30 +2,40 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen}
 use std.vec.{Vec, vecLen, vecGetOr}
+use std.buf.{bufNew, bufPushStr, bufToString}
 use std.str.{intToStr, i64ToStr, strContains, parseInt64, parseFloat}
-use std.char.{isDigitByte}
+use std.char.{isDigitByte, isIdentStartByte}
 use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
 use std.json.{parse as jsonParse, stringify as jsonStringify}
-use std.control.{pure, fmap, (<$>), (<*>), (>>=)}
 use parsec.{
-    Parser, ParseState, Span, Spanned, ParseError,
-    mkParser, stateSrc, stateLen, statePos, stateSetPos, stateFail,
-    parse, parseNamed, parsePartial, formatParseError,
-    pureP, failP, mapP, valueP, pair, map2, map3, between, alt, choice,
-    cut, tryP, label, optional, optOr, peek, notFollowedBy, verify, mapOpt,
-    recognize, spanOf, spanned, lazy, fix,
-    many, many1, manyVec, many1Vec, skipMany, skipMany1,
-    sepBy, sepBy1, sepByVec, sepBy1Vec, sepEndBy, foldMany, foldSepBy,
-    count, countVec, chainl1, chainr1,
+    Parser, ByteParser, TokParser, ByteCursor, TokEntry, TokCursor,
+    Span, Spanned, ParseFail, ParseError, InfixInfo,
+    spanNew, unionSpan,
+    byteSrc, byteLen, bytePos, byteSetPos, bytePeek, byteFail,
+    eatChar, eatTag, eatSymbol, expectSymbol, lex,
+    skipTrivia, tokenize,
+    parse, parseNamed, parsePartial, parseRecovering,
+    parseTokens, parseTokensRecovering,
+    formatParseError, formatParseErrors,
+    ok, fail, map, value, pair, preceded, terminated, between, delimited,
+    commit, cut, orElse, (<|>), choice, backtrack, opt, optOr,
+    peek, notFollowedBy, hadNewline, sameLine, mark, spanFrom,
+    spanOf, spanned, mapWithSpan, label, withHint, expect, verify, filterMap,
+    lazy, fix,
+    many, many1, manyVec, many1Vec, manyUntilVec, skipMany, skipMany1,
+    sepBy, sepBy1, sepByVec, sepBy1Vec, sepEndBy, sepEndByVec,
+    foldMany, foldSepBy, count, countVec, chainl1, chainr1,
+    pratt, prattInfix, prattPrec, recover,
+    peekTok, peekTokKind, atTok, atTokIf, peekNthTok, bumpTok, pushToken,
+    eatTok, expectTok, matchTok, expectMatchTok, tok, skipTok,
     dispatch, byteTable,
     eof, position, peekByte, anyByte, anyChar, byte, skipByte, char, skipChar,
-    satisfyByte, byteRange, oneOf, noneOf, tag, skipTag, takeN,
+    satisfyByte, byteRange, oneOf, noneOf, tag, skipTag, takeN, recognize,
     takeWhile, takeWhile1, skipWhile, skipWhile1, takeUntilByte, skipUntilByte,
     skipSpaces, skipSpaces1, skipHorizontalSpaces, lexeme, symbol, skipSymbol,
     ident, identSpan, uint, decInt, decInt64, hexInt, floatLit, quotedString, quotedStringSpan,
     takeWhileByteSet, takeWhile1ByteSet, skipWhileByteSet, takeUntilByteSet,
-    takeWhileChars, takeWhile1Chars,
-    (<|>), (<*), (*>), (<?>), (<$)
+    takeWhileChars, takeWhile1Chars
 }
 
 def assertEqStr(name: String, expected: String, actual: String): Void =
@@ -39,166 +49,675 @@ def assertEqStr(name: String, expected: String, actual: String): Void =
 def powInt(base: Int, exp: Int): Int =
     if (exp <= 0) 1 else base * powInt(base, exp - 1)
 
+// ============================================================================
+// 1. Direct-Style `?` Grammar Rules & Ordinary Mutual Recursion (`ByteCursor`)
+// ============================================================================
+
+def parseBinding(s: ByteCursor): Result String ParseFail = {
+    let key = lex(s, ident)?;
+    expectSymbol(s, "=", "write `key = number`")?;
+    let num = lex(s, decInt)?;
+    Ok(key + "=" + intToStr(num))
+}
+
+data SExpr {
+    SAtom(String),
+    SList(Vec SExpr),
+}
+
+def renderSExpr(e: SExpr): String = match e {
+    SAtom(a) -> a,
+    SList(xs) -> {
+        let buf = bufNew();
+        bufPushStr(buf, "(");
+        let i = cellNew(0);
+        while (cellGet(i) < vecLen(xs)) {
+            let idx = cellGet(i);
+            if (idx > 0) bufPushStr(buf, " ") else ();
+            bufPushStr(buf, renderSExpr(vecGetOr(xs, idx, SAtom("?"))));
+            cellSet(i, idx + 1)
+        };
+        bufPushStr(buf, ")");
+        bufToString(buf)
+    },
+}
+
+def parseSExpr(s: ByteCursor): Result SExpr ParseFail = {
+    if (bytePeek(s) == 40) {
+        eatSymbol(s, "(")?;
+        commit(s);
+        let items = manyVec(parseSExpr)(s)?;
+        expectSymbol(s, ")", "close S-expression list with `)`")?;
+        Ok(SList(items))
+    } else {
+        let atom = lex(s, ident)?;
+        Ok(SAtom(atom))
+    }
+}
+
+// ============================================================================
+// 2. JSON Parser in Pure Geisha v0.2 Style
+// ============================================================================
+
 def scanDigits(src: String, n: Int, i: Int): Int =
     if (i < n && isDigitByte(strByteAt(src, i))) scanDigits(src, n, i + 1)
     else i
 
-def jsonNumberP(): Parser Value = mkParser((st: ParseState) -> {
-    let src = stateSrc(st);
-    let n = stateLen(st);
-    let start = statePos(st);
+def jsonNumber(s: ByteCursor): Result Value ParseFail = {
+    let src = byteSrc(s);
+    let n = byteLen(s);
+    let start = bytePos(s);
     let i0 = if (start < n && strByteAt(src, start) == 45) start + 1 else start;
     let i1 = scanDigits(src, n, i0);
     if (i1 == i0) {
-        stateFail(st, "JSON number")
+        byteFail(s, "JSON number")
     } else {
-        let hasDot = i1 < n && strByteAt(src, i1) == 46;
-        let i2 = if (hasDot) scanDigits(src, n, i1 + 1) else i1;
-        let hasExp = i2 < n && (strByteAt(src, i2) == 101 || strByteAt(src, i2) == 69);
-        let i3 = if (hasExp) {
-            let e0 = i2 + 1;
-            let e1 = if (e0 < n && (strByteAt(src, e0) == 43 || strByteAt(src, e0) == 45)) e0 + 1 else e0;
-            scanDigits(src, n, e1)
-        } else i2;
-        stateSetPos(st, i3);
-        let slice = ptrSliceFromStr(src, start, i3 - start);
-        if (!hasDot && !hasExp) {
-            match parseInt64(slice) {
-                Ok(v) -> Some(VInt(v)),
-                Err(_) -> match parseFloat(slice) {
-                    Ok(f) -> Some(VFloat(f)),
-                    Err(_) -> stateFail(st, "JSON number"),
-                },
-            }
+        let isFlt = i1 < n && (strByteAt(src, i1) == 46 || strByteAt(src, i1) == 101 || strByteAt(src, i1) == 69);
+        if (isFlt) {
+            let f = floatLit(s)?;
+            Ok(VFloat(f))
         } else {
-            match parseFloat(slice) {
-                Ok(f) -> Some(VFloat(f)),
-                Err(_) -> stateFail(st, "JSON number"),
+            let slice = ptrSliceFromStr(src, start, i1 - start);
+            match parseInt64(slice) {
+                Ok(v) -> {
+                    byteSetPos(s, i1);
+                    Ok(VInt(v))
+                },
+                Err(_) -> {
+                    let f = floatLit(s)?;
+                    Ok(VFloat(f))
+                },
             }
         }
     }
-})
+}
 
-def buildJsonParser(): Parser Value = {
-    let ws = skipSpaces();
-    let comma = lexeme(skipByte(44));
-    let colon = lexeme(skipByte(58));
-    let lbrack = lexeme(skipByte(91));
-    let rbrack = lexeme(skipByte(93));
-    let lbrace = lexeme(skipByte(123));
-    let rbrace = lexeme(skipByte(125));
-    let nullP = lexeme(VNull <$ skipTag("null"));
-    let trueP = lexeme(VBool(true) <$ skipTag("true"));
-    let falseP = lexeme(VBool(false) <$ skipTag("false"));
-    let strP = lexeme(VStr <$> quotedString());
-    let numP = lexeme(jsonNumberP());
+def jsonKeyVal(s: ByteCursor): Result (String, Value) ParseFail = {
+    let k = lex(s, quotedString)?;
+    eatSymbol(s, ":")?;
+    let v = jsonVal(s)?;
+    Ok((k, v))
+}
 
-    let valP = fix((selfVal) -> {
-        let arrP = VArr <$> between(lbrack, rbrack, sepBy(selfVal, comma));
-        let kvP = pair(lexeme(quotedString()) <* colon, selfVal);
-        let objP = VObj <$> between(lbrace, rbrace, sepBy(kvP, comma));
-        byteTable(failP("JSON value"), [
-            (123, objP),
-            (91, arrP),
-            (34, strP),
-            (116, trueP),
-            (102, falseP),
-            (110, nullP),
-            (45, numP),
-            (48, numP), (49, numP), (50, numP), (51, numP), (52, numP),
-            (53, numP), (54, numP), (55, numP), (56, numP), (57, numP),
-        ])
-    });
-    ws *> valP
+def jsonVal(s: ByteCursor): Result Value ParseFail = {
+    let b = bytePeek(s);
+    if (b == 123) {
+        eatSymbol(s, "{")?;
+        let fields = sepBy(jsonKeyVal, skipSymbol(","))(s)?;
+        eatSymbol(s, "}")?;
+        Ok(VObj(fields))
+    } else if (b == 91) {
+        eatSymbol(s, "[")?;
+        let items = sepBy(jsonVal, skipSymbol(","))(s)?;
+        eatSymbol(s, "]")?;
+        Ok(VArr(items))
+    } else if (b == 34) {
+        let str = lex(s, quotedString)?;
+        Ok(VStr(str))
+    } else if (b == 116) {
+        eatSymbol(s, "true")?;
+        Ok(VBool(true))
+    } else if (b == 102) {
+        eatSymbol(s, "false")?;
+        Ok(VBool(false))
+    } else if (b == 110) {
+        eatSymbol(s, "null")?;
+        Ok(VNull)
+    } else {
+        lex(s, jsonNumber)
+    }
+}
+
+def parseJsonDoc(s: ByteCursor): Result Value ParseFail = {
+    skipSpaces(s)?;
+    jsonVal(s)
+}
+
+// ============================================================================
+// 3. Compiler-Grade Mini-Geisha Frontend (`tokenize` + `TokCursor` + `pratt` + `recover`)
+// ============================================================================
+
+data MiniTok {
+    TkDef,
+    TkLet,
+    TkMatch,
+    TkIdent(String),
+    TkInt(Int),
+    TkLParen,
+    TkRParen,
+    TkLBrace,
+    TkRBrace,
+    TkComma,
+    TkColon,
+    TkSemi,
+    TkDot,
+    TkQuestion,
+    TkEq,
+    TkArrow,
+    TkFatArrow,
+    TkOp(String),
+}
+
+instance Eq MiniTok {
+    def (==)(a: MiniTok, b: MiniTok): Bool = match (a, b) {
+        (TkDef, TkDef) -> true,
+        (TkLet, TkLet) -> true,
+        (TkMatch, TkMatch) -> true,
+        (TkIdent(x), TkIdent(y)) -> x == y,
+        (TkInt(x), TkInt(y)) -> x == y,
+        (TkLParen, TkLParen) -> true,
+        (TkRParen, TkRParen) -> true,
+        (TkLBrace, TkLBrace) -> true,
+        (TkRBrace, TkRBrace) -> true,
+        (TkComma, TkComma) -> true,
+        (TkColon, TkColon) -> true,
+        (TkSemi, TkSemi) -> true,
+        (TkDot, TkDot) -> true,
+        (TkQuestion, TkQuestion) -> true,
+        (TkEq, TkEq) -> true,
+        (TkArrow, TkArrow) -> true,
+        (TkFatArrow, TkFatArrow) -> true,
+        (TkOp(x), TkOp(y)) -> x == y,
+        _ -> false,
+    }
+    def (!=)(a: MiniTok, b: MiniTok): Bool = !(a == b)
+}
+
+def describeMiniTok(tk: MiniTok): String = match tk {
+    TkDef -> "'def'",
+    TkLet -> "'let'",
+    TkMatch -> "'match'",
+    TkIdent(s) -> "identifier '" + s + "'",
+    TkInt(n) -> "integer '" + intToStr(n) + "'",
+    TkLParen -> "'('",
+    TkRParen -> "')'",
+    TkLBrace -> "'{'",
+    TkRBrace -> "'}'",
+    TkComma -> "','",
+    TkColon -> "':'",
+    TkSemi -> "';'",
+    TkDot -> "'.'",
+    TkQuestion -> "'?'",
+    TkEq -> "'='",
+    TkArrow -> "'->'",
+    TkFatArrow -> "'=>'",
+    TkOp(op) -> "operator '" + op + "'",
+}
+
+def isSymOpByte(b: Int): Bool =
+    b == 43 || b == 45 || b == 42 || b == 47 || b == 94
+    || b == 60 || b == 62 || b == 61 || b == 33
+    || b == 38 || b == 124 || b == 126
+
+def lexMiniToken(s: ByteCursor): Result MiniTok ParseFail = {
+    let b = bytePeek(s);
+    if (isIdentStartByte(b)) {
+        let w = ident(s)?;
+        if (w == "def") Ok(TkDef)
+        else if (w == "let") Ok(TkLet)
+        else if (w == "match") Ok(TkMatch)
+        else Ok(TkIdent(w))
+    } else if (isDigitByte(b)) {
+        let n = uint(s)?;
+        Ok(TkInt(n))
+    } else if (b == 40) { eatChar(s, '(')?; Ok(TkLParen) }
+    else if (b == 41) { eatChar(s, ')')?; Ok(TkRParen) }
+    else if (b == 123) { eatChar(s, '{')?; Ok(TkLBrace) }
+    else if (b == 125) { eatChar(s, '}')?; Ok(TkRBrace) }
+    else if (b == 44) { eatChar(s, ',')?; Ok(TkComma) }
+    else if (b == 58) { eatChar(s, ':')?; Ok(TkColon) }
+    else if (b == 59) { eatChar(s, ';')?; Ok(TkSemi) }
+    else if (b == 46) { eatChar(s, '.')?; Ok(TkDot) }
+    else if (b == 63) { eatChar(s, '?')?; Ok(TkQuestion) }
+    else if (isSymOpByte(b)) {
+        let sym = takeWhile1(isSymOpByte, "operator")(s)?;
+        if (sym == "=") Ok(TkEq)
+        else if (sym == "->") Ok(TkArrow)
+        else if (sym == "=>") Ok(TkFatArrow)
+        else Ok(TkOp(sym))
+    } else {
+        byteFail(s, "mini-Geisha token")
+    }
+}
+
+data MiniType {
+    TyApp(String, Vec MiniType),
+}
+
+data MiniExpr {
+    ExVar(Span, String),
+    ExInt(Span, Int),
+    ExTypeCall(Span, MiniType, Vec MiniExpr),
+    ExUnary(Span, String, MiniExpr),
+    ExField(Span, MiniExpr, String),
+    ExTry(Span, MiniExpr),
+    ExCall(Span, MiniExpr, Vec MiniExpr),
+    ExBin(Span, String, MiniExpr, MiniExpr),
+    ExMatch(Span, MiniExpr, Vec (Int, MiniExpr)),
+}
+
+data MiniDecl {
+    DeclLet(Span, String, Option MiniType, MiniExpr),
+    DeclDef(Span, String, MiniType, MiniExpr),
+    DeclExpr(Span, MiniExpr),
+    DeclError(Span),
+}
+
+def exprSpan(e: MiniExpr): Span = match e {
+    ExVar(sp, _) -> sp,
+    ExInt(sp, _) -> sp,
+    ExTypeCall(sp, _, _) -> sp,
+    ExUnary(sp, _, _) -> sp,
+    ExField(sp, _, _) -> sp,
+    ExTry(sp, _) -> sp,
+    ExCall(sp, _, _) -> sp,
+    ExBin(sp, _, _, _) -> sp,
+    ExMatch(sp, _, _) -> sp,
+}
+
+def renderType(ty: MiniType): String = match ty {
+    TyApp(name, args) ->
+        if (vecLen(args) == 0) name
+        else {
+            let buf = bufNew();
+            bufPushStr(buf, name);
+            bufPushStr(buf, "<");
+            let i = cellNew(0);
+            while (cellGet(i) < vecLen(args)) {
+                let idx = cellGet(i);
+                if (idx > 0) bufPushStr(buf, ",") else ();
+                bufPushStr(buf, renderType(vecGetOr(args, idx, TyApp("?", args))));
+                cellSet(i, idx + 1)
+            };
+            bufPushStr(buf, ">");
+            bufToString(buf)
+        },
+}
+
+def renderExpr(e: MiniExpr): String = match e {
+    ExVar(_, s) -> s,
+    ExInt(_, n) -> intToStr(n),
+    ExTypeCall(_, ty, args) -> {
+        let buf = bufNew();
+        bufPushStr(buf, renderType(ty));
+        bufPushStr(buf, "(");
+        let i = cellNew(0);
+        while (cellGet(i) < vecLen(args)) {
+            let idx = cellGet(i);
+            if (idx > 0) bufPushStr(buf, ",") else ();
+            bufPushStr(buf, renderExpr(vecGetOr(args, idx, ExInt(spanNew(0, 0), 0))));
+            cellSet(i, idx + 1)
+        };
+        bufPushStr(buf, ")");
+        bufToString(buf)
+    },
+    ExUnary(_, op, x) -> "(" + op + renderExpr(x) + ")",
+    ExField(_, x, f) -> "(" + renderExpr(x) + "." + f + ")",
+    ExTry(_, x) -> "(" + renderExpr(x) + "?)",
+    ExCall(_, fn, args) -> {
+        let buf = bufNew();
+        bufPushStr(buf, "call(");
+        bufPushStr(buf, renderExpr(fn));
+        let i = cellNew(0);
+        while (cellGet(i) < vecLen(args)) {
+            let idx = cellGet(i);
+            bufPushStr(buf, ",");
+            bufPushStr(buf, renderExpr(vecGetOr(args, idx, ExInt(spanNew(0, 0), 0))));
+            cellSet(i, idx + 1)
+        };
+        bufPushStr(buf, ")");
+        bufToString(buf)
+    },
+    ExBin(_, op, l, r) -> "(" + renderExpr(l) + " " + op + " " + renderExpr(r) + ")",
+    ExMatch(_, scrut, arms) -> "match(" + renderExpr(scrut) + ":" + intToStr(vecLen(arms)) + ")",
+}
+
+def asMiniIdent(tk: MiniTok): Option String = match tk {
+    TkIdent(s) -> Some(s),
+    _ -> None,
+}
+
+def asMiniInt(tk: MiniTok): Option Int = match tk {
+    TkInt(n) -> Some(n),
+    _ -> None,
+}
+
+// Context-sensitive closing `>` for generic types: splits `>>` / `>>>` via `pushToken`!
+def eatClosingGt(s: TokCursor MiniTok): Result Span ParseFail = match peekTok(s) {
+    Some(e) -> match e.kind {
+        TkOp(sym) ->
+            if (sym == ">") {
+                let _ = bumpTok(s)?;
+                Ok(e.span)
+            } else if (strLen(sym) >= 2 && strByteAt(sym, 0) == 62) {
+                let _ = bumpTok(s)?;
+                let firstGt = Span { fileId: e.span.fileId, start: e.span.start, end: e.span.start + 1 };
+                let remSpan = Span { fileId: e.span.fileId, start: e.span.start + 1, end: e.span.end };
+                let remSym = ptrSliceFromStr(sym, 1, strLen(sym) - 1);
+                pushToken(s, TokEntry { kind: TkOp(remSym), span: remSpan, hadNewline: false });
+                Ok(firstGt)
+            } else {
+                expectTok(s, TkOp(">"), "close generic type argument list with `>`")
+            },
+        _ -> expectTok(s, TkOp(">"), "close generic type argument list with `>`"),
+    },
+    None -> expectTok(s, TkOp(">"), "close generic type argument list with `>`"),
+}
+
+def parseMiniType(s: TokCursor MiniTok): Result MiniType ParseFail = {
+    let (_, name) = expectMatchTok(s, asMiniIdent, "type name", "expected a type constructor name")?;
+    if (atTok(s, TkOp("<"))) {
+        let _ = eatTok(s, TkOp("<"))?;
+        let args = sepBy1Vec(parseMiniType, skipTok(TkComma))(s)?;
+        let _ = eatClosingGt(s)?;
+        Ok(TyApp(name, args))
+    } else {
+        let empty: Vec MiniType = manyVec(fail("none"))(s)?;
+        Ok(TyApp(name, empty))
+    }
+}
+
+// Dynamic operator precedence lookup (supports arbitrary custom symbolic operators)
+def lookupInfix(sym: String): InfixInfo String =
+    if (sym == "|>") InfixInfo { op: sym, prec: 2, rightAssoc: false }
+    else if (sym == "||") InfixInfo { op: sym, prec: 3, rightAssoc: false }
+    else if (sym == "&&") InfixInfo { op: sym, prec: 4, rightAssoc: false }
+    else if (sym == "<|>") InfixInfo { op: sym, prec: 5, rightAssoc: true }
+    else if (sym == "==" || sym == "!=") InfixInfo { op: sym, prec: 6, rightAssoc: false }
+    else if (sym == "<" || sym == ">" || sym == "<=" || sym == ">=") InfixInfo { op: sym, prec: 7, rightAssoc: false }
+    else if (sym == "<<" || sym == ">>") InfixInfo { op: sym, prec: 10, rightAssoc: false }
+    else if (sym == "+" || sym == "-") InfixInfo { op: sym, prec: 11, rightAssoc: false }
+    else if (sym == "*" || sym == "/") InfixInfo { op: sym, prec: 12, rightAssoc: false }
+    else if (sym == "^" || sym == "**") InfixInfo { op: sym, prec: 14, rightAssoc: true }
+    else InfixInfo { op: sym, prec: 9, rightAssoc: false }
+
+def parseMiniInfixOp(s: TokCursor MiniTok): Result (InfixInfo String) ParseFail = match peekTok(s) {
+    Some(e) -> match e.kind {
+        TkOp(sym) -> {
+            let _ = bumpTok(s)?;
+            Ok(lookupInfix(sym))
+        },
+        _ -> expectTokIf_fail(s),
+    },
+    None -> expectTokIf_fail(s),
+}
+
+def expectTokIf_fail(s: TokCursor MiniTok): Result (InfixInfo String) ParseFail =
+    fail("binary operator")(s)
+
+def parseTypeCallPrimary(s: TokCursor MiniTok): Result MiniExpr ParseFail = {
+    let start = mark(s);
+    let ty = parseMiniType(s)?;
+    match ty {
+        TyApp(_, args) -> if (vecLen(args) == 0) fail("generic type call")(s) else Ok(()),
+    }?;
+    let _ = sameLine(tok(TkLParen), "same-line '('")(s)?;
+    commit(s);
+    let callArgs = sepByVec(parseMiniExpr, skipTok(TkComma))(s)?;
+    let _ = expectTok(s, TkRParen, "close call arguments with `)`")?;
+    Ok(ExTypeCall(spanFrom(s, start), ty, callArgs))
+}
+
+def parseMatchArm(s: TokCursor MiniTok): Result (Int, MiniExpr) ParseFail = {
+    let (_, pat) = expectMatchTok(s, asMiniInt, "integer pattern", "write `<int> -> <expr>`")?;
+    commit(s);
+    let _ = expectTok(s, TkArrow, "match arms use `->`, not `=>`")?;
+    let body = parseMiniExpr(s)?;
+    Ok((pat, body))
+}
+
+def parseMiniPrimary(s: TokCursor MiniTok): Result MiniExpr ParseFail = {
+    if (atTok(s, TkOp("-")) || atTok(s, TkOp("!"))) {
+        let start = mark(s);
+        let tokE = bumpTok(s)?;
+        let sym = match tokE.kind { TkOp(op) -> op, _ -> "-" };
+        // Unary binds tighter than binary ops (`minPrec = 15`), while postfix `.field`/`()`/`?` binds inside `operand`!
+        let operand = prattPrec(15, parseMiniPrimary, parseMiniPostfix, parseMiniInfixOp, combineMiniBin)(s)?;
+        Ok(ExUnary(spanFrom(s, start), sym, operand))
+    } else if (atTok(s, TkMatch)) {
+        let start = mark(s);
+        let _ = eatTok(s, TkMatch)?;
+        commit(s);
+        let scrut = parseMiniExpr(s)?;
+        let _ = expectTok(s, TkLBrace, "open match arms with `{`")?;
+        let arms = sepEndByVec(parseMatchArm, skipTok(TkComma))(s)?;
+        let _ = expectTok(s, TkRBrace, "close match expression with `}`")?;
+        Ok(ExMatch(spanFrom(s, start), scrut, arms))
+    } else if (atTok(s, TkLParen)) {
+        delimited(tok(TkLParen), tok(TkRParen), parseMiniExpr, "close parenthesized expression with `)`")(s)
+    } else if (atTokIf(s, (tk) -> match tk { TkInt(_) -> true, _ -> false })) {
+        let (sp, n) = matchTok(s, asMiniInt, "integer literal")?;
+        Ok(ExInt(sp, n))
+    } else {
+        // Speculatively try `Foo<T>(args)` (with `pushToken` `>>` splitting!); on failure, rewind cleanly including `pushed`!
+        let varP: TokParser MiniTok MiniExpr = (sc: TokCursor MiniTok) -> {
+            let (sp, name) = expectMatchTok(sc, asMiniIdent, "expression", "expected an identifier, literal, or `(`")?;
+            Ok(ExVar(sp, name))
+        };
+        (backtrack(parseTypeCallPrimary) <|> varP)(s)
+    }
+}
+
+def parseMiniPostfix(s: TokCursor MiniTok, lhs: MiniExpr): Result (Option MiniExpr) ParseFail = {
+    // Newline-sensitive postfix call: `f(x)\n(y)` does NOT treat `(y)` on next line as a call!
+    if (!hadNewline(s) && atTok(s, TkLParen)) {
+        let _ = eatTok(s, TkLParen)?;
+        commit(s);
+        let args = sepByVec(parseMiniExpr, skipTok(TkComma))(s)?;
+        let endSp = expectTok(s, TkRParen, "close function call arguments with `)`")?;
+        Ok(Some(ExCall(unionSpan(exprSpan(lhs), endSp), lhs, args)))
+    } else if (atTok(s, TkDot)) {
+        let _ = eatTok(s, TkDot)?;
+        commit(s);
+        let (fsp, field) = expectMatchTok(s, asMiniIdent, "field name", "write `expr.field`")?;
+        Ok(Some(ExField(unionSpan(exprSpan(lhs), fsp), lhs, field)))
+    } else if (!hadNewline(s) && atTok(s, TkQuestion)) {
+        let qsp = eatTok(s, TkQuestion)?;
+        Ok(Some(ExTry(unionSpan(exprSpan(lhs), qsp), lhs)))
+    } else {
+        Ok(None)
+    }
+}
+
+def combineMiniBin(lhs: MiniExpr, op: String, rhs: MiniExpr): MiniExpr =
+    ExBin(unionSpan(exprSpan(lhs), exprSpan(rhs)), op, lhs, rhs)
+
+def parseMiniExpr(s: TokCursor MiniTok): Result MiniExpr ParseFail =
+    pratt(parseMiniPrimary, parseMiniPostfix, parseMiniInfixOp, combineMiniBin)(s)
+
+def parseTypeAnnot(s: TokCursor MiniTok): Result MiniType ParseFail = {
+    let _ = eatTok(s, TkColon)?;
+    commit(s);
+    parseMiniType(s)
+}
+
+def parseMiniDecl(s: TokCursor MiniTok): Result MiniDecl ParseFail = {
+    let start = mark(s);
+    if (atTok(s, TkLet)) {
+        let _ = eatTok(s, TkLet)?;
+        commit(s);
+        let (_, name) = expectMatchTok(s, asMiniIdent, "variable name", "write `let <name> = <expr>`")?;
+        let tyOpt = opt(parseTypeAnnot)(s)?;
+        let _ = expectTok(s, TkEq, "write `let " + name + " = <expr>`")?;
+        let rhs = expect(s, parseMiniExpr, "expression", "provide a right-hand side expression after `=`")?;
+        let _ = opt(skipTok(TkSemi))(s)?;
+        Ok(DeclLet(spanFrom(s, start), name, tyOpt, rhs))
+    } else if (atTok(s, TkDef)) {
+        let _ = eatTok(s, TkDef)?;
+        commit(s);
+        let (_, name) = expectMatchTok(s, asMiniIdent, "function name", "write `def <name>: <Type> = <expr>`")?;
+        let _ = expectTok(s, TkColon, "annotate return type with `: <Type>`")?;
+        let retTy = parseMiniType(s)?;
+        let _ = expectTok(s, TkEq, "write `= <body>` after signature")?;
+        let body = expect(s, parseMiniExpr, "expression", "provide function body expression")?;
+        let _ = opt(skipTok(TkSemi))(s)?;
+        Ok(DeclDef(spanFrom(s, start), name, retTy, body))
+    } else {
+        let e = parseMiniExpr(s)?;
+        let _ = opt(skipTok(TkSemi))(s)?;
+        Ok(DeclExpr(spanFrom(s, start), e))
+    }
+}
+
+def parseMiniModuleRecovering(s: TokCursor MiniTok): Result (Vec MiniDecl) ParseFail = {
+    let syncBoundary = skipTok(TkSemi) <|> value((), peek(tok(TkLet) <|> tok(TkDef)));
+    manyVec(recover(parseMiniDecl, syncBoundary, (sp) -> DeclError(sp)))(s)
+}
+
+def renderDeclSummary(d: MiniDecl): String = match d {
+    DeclLet(_, name, Some(ty), e) -> "let " + name + ":" + renderType(ty) + "=" + renderExpr(e),
+    DeclLet(_, name, None, e) -> "let " + name + "=" + renderExpr(e),
+    DeclDef(_, name, ty, e) -> "def " + name + ":" + renderType(ty) + "=" + renderExpr(e),
+    DeclExpr(_, e) -> "expr " + renderExpr(e),
+    DeclError(_) -> "<error>",
 }
 
 def main(): Void = {
-    // 1. HKT Functor / Applicative / Monad (<$>, <*>, >>=, pure)
-    let addPair = ((a: Int) -> (b: Int) -> a * 10 + b) <$> (lexeme(decInt()) <* lexeme(skipChar(','))) <*> lexeme(decInt());
-    assertEqStr("hkt_applicative", "42", match parse(addPair, "4, 2") { Ok(v) -> intToStr(v), Err(e) -> formatParseError(e) });
+    // 1. Geisha-native direct-style `?` rules + combinators + ordinary `def` mutual recursion
+    let bindingsP = (s: ByteCursor) -> {
+        skipSpaces(s)?;
+        sepEndByVec(parseBinding, skipSymbol(";"))(s)
+    };
+    assertEqStr("direct_style_bindings", "2:port=8080", match parse(bindingsP, "  host_id = 42; port = 8080; ") {
+        Ok(v) -> intToStr(vecLen(v)) + ":" + vecGetOr(v, 1, ""),
+        Err(e) -> formatParseError(e),
+    });
 
-    let monadP = lexeme(ident()) >>= (k) -> (skipSymbol("=") *> lexeme(decInt())) >>= (v) -> pure(k + "=" + intToStr(v));
-    assertEqStr("hkt_monad", "age=27", match parse(monadP, "age = 27") { Ok(s) -> s, Err(e) -> formatParseError(e) });
+    let sexprP = (s: ByteCursor) -> {
+        skipSpaces(s)?;
+        parseSExpr(s)
+    };
+    assertEqStr("mutual_def_recursion", "(define (square x) (mul x x))", match parse(sexprP, " (define (square x) (mul x x)) ") {
+        Ok(e) -> renderSExpr(e),
+        Err(err) -> formatParseError(err),
+    });
 
-    // 2. Recursive expression parser with chainl1 & chainr1
-    let lp = lexeme(skipByte(40));
-    let rp = lexeme(skipByte(41));
-    let addOp = (((a: Int, b: Int) -> a + b) <$ lexeme(skipByte(43)))
-        <|> (((a: Int, b: Int) -> a - b) <$ lexeme(skipByte(45)));
-    let mulOp = (((a: Int, b: Int) -> a * b) <$ lexeme(skipByte(42)))
-        <|> (((a: Int, b: Int) -> a / b) <$ lexeme(skipByte(47)));
-    let powOp = ((a: Int, b: Int) -> powInt(a, b)) <$ lexeme(skipByte(94));
+    // 2. chainl1 & chainr1 expression combinators
+    let lp = skipSymbol("(");
+    let rp = skipSymbol(")");
+    let addOp = value((a: Int, b: Int) -> a + b, skipSymbol("+"))
+        <|> value((a: Int, b: Int) -> a - b, skipSymbol("-"));
+    let mulOp = value((a: Int, b: Int) -> a * b, skipSymbol("*"))
+        <|> value((a: Int, b: Int) -> a / b, skipSymbol("/"));
+    let powOp = value((a: Int, b: Int) -> powInt(a, b), skipSymbol("^"));
     let exprP = fix((selfExpr) -> {
-        let atom = lexeme(decInt()) <|> between(lp, rp, selfExpr);
+        let atom = lexeme(decInt) <|> between(lp, rp, selfExpr);
         let power = chainr1(atom, powOp);
         let term = chainl1(power, mulOp);
         chainl1(term, addOp)
     });
-    assertEqStr("expr_chainl1_chainr1", "529", match parse(skipSpaces() *> exprP, "  10 - 3 - 2 + 2 ^ 3 ^ 2 + (1 + 2) * 4") {
+    assertEqStr("expr_chainl1_chainr1", "529", match parse(preceded(skipSpaces, exprP), "  10 - 3 - 2 + 2 ^ 3 ^ 2 + (1 + 2) * 4") {
         Ok(v) -> intToStr(v),
         Err(e) -> formatParseError(e),
     });
 
-    // 3. cut & sharp 1D diagnostics
-    let stmtP =
-        (skipSymbol("let") *> cut(pair(lexeme(ident()) <* skipSymbol("="), lexeme(decInt()))))
-        <|> (skipSymbol("var") *> pair(lexeme(ident()) <* skipSymbol("="), lexeme(decInt())));
-    assertEqStr("cut_1d_diag", "cutOk", match parseNamed(stmtP, "test.dsl", "let x = oops") {
+    // 3. `commit` / `cut`, `withHint`, `near:`, and sharp 1D Geisha diagnostics
+    let letRule = (s: ByteCursor) -> {
+        eatSymbol(s, "let")?;
+        commit(s);
+        let name = lex(s, ident)?;
+        expectSymbol(s, "=", "write `let name = <int>`")?;
+        let rhs = expect(s, lexeme(decInt), "integer", "integer literal required after `=`")?;
+        Ok((name, rhs))
+    };
+    let varRule = (s: ByteCursor) -> {
+        eatSymbol(s, "var")?;
+        let name = lex(s, ident)?;
+        eatSymbol(s, "=")?;
+        let rhs = lex(s, decInt)?;
+        Ok((name, rhs))
+    };
+    assertEqStr("cut_1d_diag_hint", "cutOk", match parseNamed(letRule <|> varRule, "test.dsl", "let x = oops") {
         Ok(_) -> "unexpected-ok",
         Err(e) -> {
             let msg = formatParseError(e);
-            if (e.line == 1 && e.col == 9 && strContains(msg, "test.dsl:1:9: error[parse]: expected integer, found 'o'")) "cutOk"
+            if (e.line == 1
+                && e.col == 9
+                && e.nearText == "oops"
+                && strContains(msg, "test.dsl:1:9: error[parse]: expected integer, found 'o'")
+                && strContains(msg, "near: oops")
+                && strContains(msg, "hint: integer literal required after `=`")) "cutOk"
             else msg
         },
     });
 
-    // 4. tryP overrides cut & multi-line error line/col
-    let tryBranch = tryP(skipTag("ab") *> cut(skipTag("cd"))) <|> skipTag("abef");
-    assertEqStr("tryP_backtrack", "tryOk", match parse(tryBranch, "abef") { Ok(_) -> "tryOk", Err(e) -> formatParseError(e) });
+    // 4. `backtrack` overrides `commit` / `cut`, plus multi-line line/col accuracy
+    let tryBranch = backtrack((s: ByteCursor) -> {
+        eatTag(s, "ab")?;
+        commit(s);
+        eatTag(s, "cd")
+    }) <|> skipTag("abef");
+    assertEqStr("backtrack_overrides_commit", "tryOk", match parse(tryBranch, "abef") {
+        Ok(_) -> "tryOk",
+        Err(e) -> formatParseError(e),
+    });
 
-    let multiLineP = sepBy1(lexeme(decInt()), lexeme(skipChar(',')));
+    let multiLineP = sepBy1(lexeme(decInt), skipSymbol(","));
     assertEqStr("multiline_err", "mlErrOk", match parseNamed(multiLineP, "nums.txt", "1,\n2,\n3!") {
         Ok(_) -> "unexpected-ok",
         Err(e) -> if (e.line == 3 && e.col == 2 && e.expected == "end of input") "mlErrOk" else formatParseError(e),
     });
 
-    // 5. quotedString (fast unescaped + escaped + UTF-16 surrogate pair)
-    assertEqStr("quoted_fast", "hello world", match parse(quotedString(), "\"hello world\"") { Ok(s) -> s, Err(_) -> "err" });
-    assertEqStr("quoted_escapes", "escOk", match parse(quotedString(), "\"a\\nb\\t\\u0041\"") {
+    // 5. `quotedString` (fast SIMD unescaped + RFC 8259 escapes + UTF-16 surrogate pair)
+    assertEqStr("quoted_fast", "hello world", match parse(quotedString, "\"hello world\"") { Ok(s) -> s, Err(_) -> "err" });
+    assertEqStr("quoted_escapes", "escOk", match parse(quotedString, "\"a\\nb\\t\\u0041\"") {
         Ok(s) -> if (strLen(s) == 5 && strByteAt(s, 1) == 10 && strByteAt(s, 3) == 9 && strByteAt(s, 4) == 65) "escOk" else "escBad",
         Err(_) -> "escErr",
     });
+    assertEqStr("quoted_surrogate_pair", "4:240", match parse(quotedString, "\"\\uD83D\\uDE80\"") {
+        Ok(s) -> intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)),
+        Err(_) -> "surrErr",
+    });
 
-    // 6. Numbers, spans, streaming folds, Vec repetition, lookahead, O(1) dispatch
-    assertEqStr("numbers", "-5000000000:255:pi", match parse(map3(lexeme(decInt64()), lexeme(skipTag("0x") *> hexInt()), lexeme(floatLit()), (a, b, c) -> i64ToStr(a) + ":" + intToStr(b) + ":" + (if (c > 3.13 && c < 3.15) "pi" else "bad")), "-5000000000 0xFF 3.14") {
+    // 6. Numbers, spans, streaming folds, Vec repetition, lookahead, O(1) byteTable
+    let numTupleP = (s: ByteCursor) -> {
+        let a = lex(s, decInt64)?;
+        eatTag(s, "0x")?;
+        let b = lex(s, hexInt)?;
+        let c = lex(s, floatLit)?;
+        Ok(i64ToStr(a) + ":" + intToStr(b) + ":" + (if (c > 3.13 && c < 3.15) "pi" else "bad"))
+    };
+    assertEqStr("numbers", "-5000000000:255:pi", match parse(numTupleP, "-5000000000 0xFF 3.14") {
         Ok(s) -> s,
         Err(e) -> formatParseError(e),
     });
 
-    let sumP = foldSepBy(lexeme(uint()), lexeme(skipChar(',')), () -> 0, (acc, x) -> acc + x);
+    let sumP = foldSepBy(lexeme(uint), skipSymbol(","), () -> 0, (acc, x) -> acc + x);
     assertEqStr("foldSepBy", "100", match parse(sumP, "10, 20, 30, 40") { Ok(v) -> intToStr(v), Err(_) -> "err" });
 
-    let vecP = sepByVec(lexeme(ident()), lexeme(skipChar(';')));
+    let vecP = sepByVec(lexeme(ident), skipSymbol(";"));
     assertEqStr("sepByVec", "3:beta", match parse(vecP, "alpha; beta; gamma") {
         Ok(v) -> intToStr(vecLen(v)) + ":" + vecGetOr(v, 1, ""),
         Err(_) -> "err",
     });
 
-    let spanP = skipSpaces() *> spanned(recognize(ident() *> skipChar(':') *> takeWhile1(isDigitByte, "digits")));
+    let spanP = (s: ByteCursor) -> {
+        skipSpaces(s)?;
+        spanned(recognize((sc: ByteCursor) -> {
+            let _ = ident(sc)?;
+            eatChar(sc, ':')?;
+            let _ = takeWhile1(isDigitByte, "digits")(sc)?;
+            Ok(())
+        }))(s)
+    };
     assertEqStr("spanned_recognize", "2..6=k:99", match parse(spanP, "  k:99") {
-        Ok(Spanned { span, value }) -> intToStr(span.start) + ".." + intToStr(span.end) + "=" + value,
+        Ok(Spanned { span, value: v }) -> intToStr(span.start) + ".." + intToStr(span.end) + "=" + v,
         Err(_) -> "err",
     });
 
-    let kwNotIdent = (tag("if") <* notFollowedBy(satisfyByte((b) -> b >= 97 && b <= 122, "letter"), "word boundary")) <|> ident();
-    assertEqStr("notFollowedBy", "ifdef", match parse(kwNotIdent, "ifdef") { Ok(s) -> s, Err(_) -> "err" });
+    let kwIf = (s: ByteCursor) -> {
+        let w = tag("if")(s)?;
+        notFollowedBy(satisfyByte((b) -> b >= 97 && b <= 122, "letter"), "word boundary")(s)?;
+        Ok(w)
+    };
+    assertEqStr("notFollowedBy", "ifdef", match parse(kwIf <|> ident, "ifdef") { Ok(s) -> s, Err(_) -> "err" });
 
-    let dispP = byteTable(failP("token"), [
-        (43, "plus" <$ skipByte(43)),
-        (45, "minus" <$ skipByte(45)),
-        (42, "star" <$ skipByte(42)),
+    let dispP = byteTable(fail("token"), [
+        (43, value("plus", skipByte(43))),
+        (45, value("minus", skipByte(45))),
+        (42, value("star", skipByte(42))),
     ]);
-    assertEqStr("byteTable", "3", match parse(sepBy(dispP, skipSpaces1()), "+ - *") {
+    assertEqStr("byteTable", "3", match parse(sepBy(dispP, skipSpaces1), "+ - *") {
         Ok(xs) -> intToStr(listLen(xs)),
         Err(_) -> "err",
     });
@@ -210,8 +729,7 @@ def main(): Void = {
 
     // 7. Full nested JSON equivalence against std.json
     let sampleJson = "{\"name\":\"geisha\",\"ver\":2,\"ok\":true,\"none\":null,\"arr\":[1,2.5,\"hi\\n\"]}";
-    let jp = buildJsonParser();
-    let parsecOut = match parse(jp, sampleJson) {
+    let parsecOut = match parse(parseJsonDoc, sampleJson) {
         Ok(v) -> jsonStringify(v),
         Err(e) -> "ERR:" + formatParseError(e),
     };
@@ -221,21 +739,21 @@ def main(): Void = {
     };
     assertEqStr("json_equivalence", stdOut, parsecOut);
 
-    // 8. SIMD-accelerated scanners: long strings (>64B), ByteSet LUTs, spans, and Stage-1 structural indexer
+    // 8. SIMD-accelerated scanners: >64B strings, spans, ByteSet LUTs, and takeUntilByte
     let longInner = "abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_tail_ok";
-    assertEqStr("quoted_long_simd", longInner, match parse(quotedString(), "\"" + longInner + "\"") {
+    assertEqStr("quoted_long_simd", longInner, match parse(quotedString, "\"" + longInner + "\"") {
         Ok(s) -> s,
         Err(e) -> formatParseError(e),
     });
-    assertEqStr("quoted_span_escaped", "1..41", match parse(quotedStringSpan(), "\"0123456789_0123456789_\\\"escaped\\\"_end_ok\"") {
+    assertEqStr("quoted_span_escaped", "1..41", match parse(quotedStringSpan, "\"0123456789_0123456789_\\\"escaped\\\"_end_ok\"") {
         Ok(sp) -> intToStr(sp.start) + ".." + intToStr(sp.end),
         Err(e) -> formatParseError(e),
     });
-    assertEqStr("ident_long_simd", longInner, match parse(ident(), longInner) {
+    assertEqStr("ident_long_simd", longInner, match parse(ident, longInner) {
         Ok(s) -> s,
         Err(e) -> formatParseError(e),
     });
-    assertEqStr("ident_span_simd", "0..72", match parse(identSpan(), longInner) {
+    assertEqStr("ident_span_simd", "0..72", match parse(identSpan, longInner) {
         Ok(sp) -> intToStr(sp.start) + ".." + intToStr(sp.end),
         Err(e) -> formatParseError(e),
     });
@@ -249,7 +767,7 @@ def main(): Void = {
         Err(e) -> formatParseError(e),
     });
 
-    // 9. Clinger IEEE-754 exact register fast-path & slow-path equivalence against std.str.parseFloat
+    // 9. Clinger IEEE-754 bit-exact fast-path & slow-path equivalence against std.str.parseFloat
     let floatCases = [
         "0", "-0", "0.0", "-0.0", "0e100", "-0.0e-50",
         "3.141592653589793", "-123456.789", "3403.5", "1.5e10", "2.5e-8", "9.99e+21",
@@ -260,7 +778,7 @@ def main(): Void = {
     while (match cellGet(checkFloats) { Nil -> false, _ -> true }) {
         match cellGet(checkFloats) {
             Cons(raw, rest) -> {
-                let gotBits = match parse(floatLit(), raw) {
+                let gotBits = match parse(floatLit, raw) {
                     Ok(f) -> i64ToStr(floatToBits64(f)),
                     Err(e) -> "ERR:" + formatParseError(e),
                 };
@@ -274,8 +792,121 @@ def main(): Void = {
             Nil -> (),
         }
     };
-    assertEqStr("floatLit_reject_dot", "rej", match parse(floatLit(), "12.") { Ok(_) -> "ok", Err(_) -> "rej" });
-    assertEqStr("floatLit_reject_exp", "rej", match parse(floatLit(), "12e+") { Ok(_) -> "ok", Err(_) -> "rej" });
+    assertEqStr("floatLit_reject_dot", "rej", match parse(floatLit, "12.") { Ok(_) -> "ok", Err(_) -> "rej" });
+    assertEqStr("floatLit_reject_exp", "rej", match parse(floatLit, "12e+") { Ok(_) -> "ok", Err(_) -> "rej" });
 
-    printLn("parsec spec: all assertions passed!")
+    // 10. Compiler-grade Mini-Geisha suite:
+    //   (a) Triple nested `>>>` generic splitting in `Map<String, Vec<Option<Int>>>`
+    //   (b) Speculative generic vs shift/comparison backtracking (`foo < bar >> 1` vs `Vec<Box<Int>>(x)`)
+    //   (c) Newline-sensitive postfix call disambiguation (`f(1, 2)\n(3 + 4)` vs `f(1, 2)(3 + 4)`)
+    //   (d) Dynamic `pratt` precedence (unary `-`, `.field`, `?`, right-assoc `^`, custom `|>`)
+    let miniSrc =
+        "// Header comment with newline\n"
+        + "def build: Map<String, Vec<Option<Int>>> = Vec<Box<Int>>(x)\n"
+        + "let cmp = foo < bar >> 1\n"
+        + "let piped = -obj.calc?(2) + 3 * 2 ^ 3 ^ 1 |> finish\n"
+        + "let a = f(1, 2)\n"
+        + "(3 + 4)\n";
+    let toksRes = tokenize(lexMiniToken, "//", "demo.gsa", miniSrc);
+    match toksRes {
+        Err(e) -> assertEqStr("mini_tokenize", "ok", formatParseError(e)),
+        Ok(toks) -> {
+            match parseTokens(manyVec(parseMiniDecl), miniSrc, toks, "demo.gsa", describeMiniTok) {
+                Err(e) -> assertEqStr("mini_parse", "ok", formatParseError(e)),
+                Ok(decls) -> {
+                    assertEqStr("mini_decl_count", "5", intToStr(vecLen(decls)));
+                    assertEqStr(
+                        "mini_generic_triple_gt",
+                        "def build:Map<String,Vec<Option<Int>>>=Vec<Box<Int>>(x)",
+                        renderDeclSummary(vecGetOr(decls, 0, DeclError(spanNew(0, 0))))
+                    );
+                    assertEqStr(
+                        "mini_backtrack_split_gt",
+                        "let cmp=(foo < (bar >> 1))",
+                        renderDeclSummary(vecGetOr(decls, 1, DeclError(spanNew(0, 0))))
+                    );
+                    assertEqStr(
+                        "mini_pratt_precedence",
+                        "let piped=(((-call(((obj.calc)?),2)) + (3 * (2 ^ (3 ^ 1)))) |> finish)",
+                        renderDeclSummary(vecGetOr(decls, 2, DeclError(spanNew(0, 0))))
+                    );
+                    assertEqStr(
+                        "mini_newline_call_stmt1",
+                        "let a=call(f,1,2)",
+                        renderDeclSummary(vecGetOr(decls, 3, DeclError(spanNew(0, 0))))
+                    );
+                    assertEqStr(
+                        "mini_newline_call_stmt2",
+                        "expr (3 + 4)",
+                        renderDeclSummary(vecGetOr(decls, 4, DeclError(spanNew(0, 0))))
+                    )
+                },
+            }
+        },
+    };
+
+    // (e) Multi-error `recover` + compiler-grade `hint:` on `=>` in `match` & missing RHS
+    let brokenSrc =
+        "let bad1 = ;\n"
+        + "let good1 = 10 + 20;\n"
+        + "def badMatch: Int = match x { 0 => 1 };\n"
+        + "def goodFn: Int = 7 * 6;\n";
+    match tokenize(lexMiniToken, "//", "broken.gsa", brokenSrc) {
+        Err(e) -> assertEqStr("broken_tokenize", "ok", formatParseError(e)),
+        Ok(btoks) -> {
+            let (astOpt, errs) = parseTokensRecovering(parseMiniModuleRecovering, brokenSrc, btoks, "broken.gsa", 0, describeMiniTok);
+            assertEqStr("recover_err_count", "2", intToStr(vecLen(errs)));
+            match astOpt {
+                None -> assertEqStr("recover_partial_ast", "Some", "None"),
+                Some(decls) -> {
+                    assertEqStr("recover_decl_count", "4", intToStr(vecLen(decls)));
+                    assertEqStr("recover_decl0", "<error>", renderDeclSummary(vecGetOr(decls, 0, DeclError(spanNew(0, 0)))));
+                    assertEqStr("recover_decl1", "let good1=(10 + 20)", renderDeclSummary(vecGetOr(decls, 1, DeclError(spanNew(0, 0)))));
+                    assertEqStr("recover_decl2", "<error>", renderDeclSummary(vecGetOr(decls, 2, DeclError(spanNew(0, 0)))));
+                    assertEqStr("recover_decl3", "def goodFn:Int=(7 * 6)", renderDeclSummary(vecGetOr(decls, 3, DeclError(spanNew(0, 0)))))
+                },
+            };
+            let formatted = formatParseErrors(errs);
+            assertEqStr(
+                "recover_diag_hints",
+                "hintsOk",
+                if (strContains(formatted, "broken.gsa:1:12: error[parse]: expected expression, found ';'")
+                    && strContains(formatted, "hint: provide a right-hand side expression after `=`")
+                    && strContains(formatted, "broken.gsa:3:33: error[parse]: expected '->', found '=>'")
+                    && strContains(formatted, "near: =>")
+                    && strContains(formatted, "hint: match arms use `->`, not `=>`")) "hintsOk"
+                else formatted
+            )
+        },
+    };
+
+    // (f) Delimited `{ ... }` block recovery via `manyUntilVec` (closing `}` is NOT eaten by `recover`)
+    let blockSrc = "{ let broken = ; let kept = 99; }";
+    let blockRecoverP = preceded(
+        skipTok(TkLBrace),
+        manyUntilVec(
+            recover(
+                parseMiniDecl,
+                skipTok(TkSemi) <|> value((), peek(tok(TkRBrace))),
+                (sp) -> DeclError(sp)
+            ),
+            skipTok(TkRBrace)
+        )
+    );
+    match tokenize(lexMiniToken, "//", "block.gsa", blockSrc) {
+        Err(e) -> assertEqStr("block_tokenize", "ok", formatParseError(e)),
+        Ok(blToks) -> {
+            let (blOpt, blErrs) = parseTokensRecovering(blockRecoverP, blockSrc, blToks, "block.gsa", 0, describeMiniTok);
+            assertEqStr("block_recover_errs", "1", intToStr(vecLen(blErrs)));
+            match blOpt {
+                None -> assertEqStr("block_recover_ast", "Some", "None"),
+                Some(stmts) -> {
+                    assertEqStr("block_recover_len", "2", intToStr(vecLen(stmts)));
+                    assertEqStr("block_recover_stmt1", "let kept=99", renderDeclSummary(vecGetOr(stmts, 1, DeclError(spanNew(0, 0)))))
+                },
+            }
+        },
+    };
+
+    printLn("parsec v0.2 spec: all assertions passed!")
 }
