@@ -163,20 +163,37 @@ data SpanMeta {
 data SpanMetaEntry {
     SpanMetaEntry {
         ctxCell: Cell CursorCtx,
-        meta: SpanMeta,
+        metaCell: Cell SpanMeta,
     },
 }
 
-data SpanMetaStore {
-    SpanMetaStore {
-        front: List SpanMetaEntry,
-        frontLen: Int,
-        back: List SpanMetaEntry,
-    },
+def makeSpanBucketsLoop(arr: MutArray (Vec SpanMetaEntry), i: Int): Void =
+    if (i >= 64) ()
+    else {
+        let empty: Vec SpanMetaEntry = vecNew();
+        arraySet(arr, i, empty);
+        makeSpanBucketsLoop(arr, i + 1)
+    }
+
+def initSpanBuckets(): ImmArray (Vec SpanMetaEntry) = {
+    let first: Vec SpanMetaEntry = vecNew();
+    let arr = arrayNew(64, first);
+    makeSpanBucketsLoop(arr, 1);
+    arrayFreeze(arr)
 }
 
-def gSpanMeta: Cell SpanMetaStore =
-    cellNew(SpanMetaStore { front: Nil, frontLen: 0, back: Nil })
+def gSpanBucketsOpt: Cell (Option (ImmArray (Vec SpanMetaEntry))) = cellNew(None)
+def gSpanCount: Cell Int = cellNew(0)
+def gSpanMru: Cell (Option SpanMetaEntry) = cellNew(None)
+
+def getSpanBuckets(): ImmArray (Vec SpanMetaEntry) = match cellGet(gSpanBucketsOpt) {
+    Some(bs) -> bs,
+    None -> {
+        let bs = initSpanBuckets();
+        cellSet(gSpanBucketsOpt, Some(bs));
+        bs
+    },
+}
 
 def sameIntCell(a: Cell Int, b: Cell Int): Bool = {
     let va = cellGet(a);
@@ -215,95 +232,140 @@ def sameCtxCell(a: Cell CursorCtx, b: Cell CursorCtx): Bool = {
     }
 }
 
-def findSpanMetaInList(xs: List SpanMetaEntry, target: Cell CursorCtx): Option SpanMeta = match xs {
-    Nil -> None,
-    Cons(e, rest) ->
-        if (sameCtxCell(e.ctxCell, target)) Some(e.meta)
-        else findSpanMetaInList(rest, target),
+def spanBucketIdx(m: CursorCtx): Int = {
+    let n = strLen(m.sourceName);
+    let b0 = if (n > 0) strByteAt(m.sourceName, 0) else 0;
+    let b1 = if (n > 1) strByteAt(m.sourceName, n - 1) else 0;
+    (m.fileId * 131 + n * 31 + b0 * 7 + b1) & 63
 }
 
-def filterOutSpanMetaLoop(
-    xs: List SpanMetaEntry,
-    target: Cell CursorCtx,
-    accRev: List SpanMetaEntry,
-    kept: Int
-): (List SpanMetaEntry, Int) = match xs {
-    Nil -> (listRev(accRev), kept),
-    Cons(e, rest) ->
-        if (sameCtxCell(e.ctxCell, target)) filterOutSpanMetaLoop(rest, target, accRev, kept)
-        else filterOutSpanMetaLoop(rest, target, Cons(e, accRev), kept + 1),
-}
-
-def lookupSpanMeta(ctxCell: Cell CursorCtx): Option SpanMeta = {
-    let st = cellGet(gSpanMeta);
-    match (st.front, st.back) {
-        (Nil, Nil) -> None,
-        _ -> match findSpanMetaInList(st.front, ctxCell) {
-            Some(m) -> Some(m),
-            None -> findSpanMetaInList(st.back, ctxCell),
-        },
+def findSpanEntryInVec(v: Vec SpanMetaEntry, n: Int, idx: Int, target: Cell CursorCtx): Option (Int, SpanMetaEntry) =
+    if (idx >= n) None
+    else match vecGet(v, idx) {
+        Some(e) ->
+            if (sameCtxCell(e.ctxCell, target)) Some((idx, e))
+            else findSpanEntryInVec(v, n, idx + 1, target),
+        None -> None,
     }
-}
 
-def removeSpanMeta(ctxCell: Cell CursorCtx): Void = {
-    let st = cellGet(gSpanMeta);
-    match (st.front, st.back) {
-        (Nil, Nil) -> (),
-        (Cons(h, rest), Nil) ->
-            if (sameCtxCell(h.ctxCell, ctxCell)) {
-                cellSet(gSpanMeta, SpanMetaStore { front: rest, frontLen: st.frontLen - 1, back: Nil })
-            } else {
-                let (nf, nfl) = filterOutSpanMetaLoop(st.front, ctxCell, Nil, 0);
-                cellSet(gSpanMeta, SpanMetaStore { front: nf, frontLen: nfl, back: Nil })
+def findSpanEntryAllBuckets(bs: ImmArray (Vec SpanMetaEntry), bIdx: Int, target: Cell CursorCtx): Option (Int, Int, SpanMetaEntry) =
+    if (bIdx >= 64) None
+    else {
+        let v = immArrayGet(bs, bIdx);
+        match findSpanEntryInVec(v, vecLen(v), 0, target) {
+            Some((pos, e)) -> Some((bIdx, pos, e)),
+            None -> findSpanEntryAllBuckets(bs, bIdx + 1, target),
+        }
+    }
+
+def lookupSpanEntry(ctxCell: Cell CursorCtx): Option SpanMetaEntry =
+    if (cellGet(gSpanCount) <= 0) None
+    else {
+        let bs = getSpanBuckets();
+        match cellGet(gSpanMru) {
+            Some(mru) ->
+                if (sameCtxCell(mru.ctxCell, ctxCell)) Some(mru)
+                else {
+                    let bIdx = spanBucketIdx(cellGet(ctxCell));
+                    let v = immArrayGet(bs, bIdx);
+                    match findSpanEntryInVec(v, vecLen(v), 0, ctxCell) {
+                        Some((_, hit)) -> {
+                            cellSet(gSpanMru, Some(hit));
+                            Some(hit)
+                        },
+                        None -> match findSpanEntryAllBuckets(bs, 0, ctxCell) {
+                            Some((_, _, hit)) -> {
+                                cellSet(gSpanMru, Some(hit));
+                                Some(hit)
+                            },
+                            None -> None,
+                        },
+                    }
+                },
+            None -> {
+                let bIdx = spanBucketIdx(cellGet(ctxCell));
+                let v = immArrayGet(bs, bIdx);
+                match findSpanEntryInVec(v, vecLen(v), 0, ctxCell) {
+                    Some((_, hit)) -> {
+                        cellSet(gSpanMru, Some(hit));
+                        Some(hit)
+                    },
+                    None -> match findSpanEntryAllBuckets(bs, 0, ctxCell) {
+                        Some((_, _, hit)) -> {
+                            cellSet(gSpanMru, Some(hit));
+                            Some(hit)
+                        },
+                        None -> None,
+                    },
+                }
             },
-        _ -> {
-            let (nf, nfl) = filterOutSpanMetaLoop(st.front, ctxCell, Nil, 0);
-            let (nb, _) = filterOutSpanMetaLoop(st.back, ctxCell, Nil, 0);
-            cellSet(gSpanMeta, SpanMetaStore { front: nf, frontLen: nfl, back: nb })
+        }
+    }
+
+def lookupSpanMeta(ctxCell: Cell CursorCtx): Option SpanMeta =
+    match lookupSpanEntry(ctxCell) {
+        None -> None,
+        Some(e) -> {
+            let meta = cellGet(e.metaCell);
+            if (!meta.hasErrEnd && !meta.hasFurthestEnd) None
+            else Some(meta)
         },
     }
-}
+
+def removeSpanMeta(ctxCell: Cell CursorCtx): Void =
+    match lookupSpanEntry(ctxCell) {
+        None -> (),
+        Some(e) -> {
+            let prev = cellGet(e.metaCell);
+            if (prev.hasErrEnd || prev.hasFurthestEnd) {
+                cellSet(e.metaCell, SpanMeta {
+                    hasErrEnd: false,
+                    hasFurthestEnd: false,
+                    errEnd: 0,
+                    furthestEnd: 0,
+                });
+                cellSet(gSpanCount, cellGet(gSpanCount) - 1)
+            } else ()
+        },
+    }
 
 def putSpanMeta(ctxCell: Cell CursorCtx, meta: SpanMeta): Void =
     if (!meta.hasErrEnd && !meta.hasFurthestEnd) removeSpanMeta(ctxCell)
     else {
-        let st = cellGet(gSpanMeta);
-        let entry = SpanMetaEntry { ctxCell: ctxCell, meta: meta };
-        match st.front {
-            Cons(h, rest) ->
-                if (sameCtxCell(h.ctxCell, ctxCell)) {
-                    cellSet(gSpanMeta, SpanMetaStore {
-                        front: Cons(entry, rest),
-                        frontLen: st.frontLen,
-                        back: st.back,
-                    })
-                } else {
-                    let (nf, nfl) = filterOutSpanMetaLoop(st.front, ctxCell, Nil, 0);
-                    let (nb, _) = filterOutSpanMetaLoop(st.back, ctxCell, Nil, 0);
-                    if (nfl < 256) {
-                        cellSet(gSpanMeta, SpanMetaStore {
-                            front: Cons(entry, nf),
-                            frontLen: nfl + 1,
-                            back: nb,
-                        })
-                    } else {
-                        cellSet(gSpanMeta, SpanMetaStore {
-                            front: Cons(entry, Nil),
-                            frontLen: 1,
-                            back: nf,
-                        })
-                    }
-                },
-            Nil -> {
-                let (nb, _) = filterOutSpanMetaLoop(st.back, ctxCell, Nil, 0);
-                cellSet(gSpanMeta, SpanMetaStore {
-                    front: Cons(entry, Nil),
-                    frontLen: 1,
-                    back: nb,
-                })
+        match lookupSpanEntry(ctxCell) {
+            Some(e) -> {
+                let prev = cellGet(e.metaCell);
+                if (!prev.hasErrEnd && !prev.hasFurthestEnd) {
+                    cellSet(gSpanCount, cellGet(gSpanCount) + 1)
+                } else ();
+                cellSet(e.metaCell, meta)
+            },
+            None -> {
+                let m = cellGet(ctxCell);
+                let bIdx = spanBucketIdx(m);
+                let v = immArrayGet(getSpanBuckets(), bIdx);
+                let entry = SpanMetaEntry {
+                    ctxCell: ctxCell,
+                    metaCell: cellNew(meta),
+                };
+                vecPush(v, entry);
+                cellSet(gSpanCount, cellGet(gSpanCount) + 1);
+                cellSet(gSpanMru, Some(entry))
             },
         }
     }
+
+def insertFreshSpanMeta(ctxCell: Cell CursorCtx, m: CursorCtx, meta: SpanMeta): Void = {
+    let bIdx = spanBucketIdx(m);
+    let v = immArrayGet(getSpanBuckets(), bIdx);
+    let entry = SpanMetaEntry {
+        ctxCell: ctxCell,
+        metaCell: cellNew(meta),
+    };
+    vecPush(v, entry);
+    cellSet(gSpanCount, cellGet(gSpanCount) + 1);
+    cellSet(gSpanMru, Some(entry))
+}
 
 def restoreSpanMeta(ctxCell: Cell CursorCtx, saved: Option SpanMeta): Void = match saved {
     None -> removeSpanMeta(ctxCell),
@@ -422,10 +484,18 @@ pub def ctxFailSpan(
 ): Result a ParseFail = {
     let clampedEnd = if (endOff < startOff) startOff else endOff;
     let m = cellGet(ctxCell);
-    let sc = match lookupSpanMeta(ctxCell) {
-        Some(prev) -> prev,
-        None -> emptySpanMeta(),
-    };
+    let isFreshCtx =
+        m.furthestPos == -1
+        && m.errPos == 0
+        && strLen(m.errHint) == 0
+        && m.errExpected == "valid input"
+        && match m.diagsRev { Nil -> true, _ -> false };
+    let sc =
+        if (isFreshCtx) emptySpanMeta()
+        else match lookupSpanMeta(ctxCell) {
+            Some(prev) -> prev,
+            None -> emptySpanMeta(),
+        };
     let strictlyFurther = startOff > m.furthestPos;
     let samePos = startOff == m.furthestPos;
     let prevEnd = if (sc.hasFurthestEnd) sc.furthestEnd else -1;
@@ -437,7 +507,7 @@ pub def ctxFailSpan(
         else if (samePos) {
             if (strLen(hint) > 0) hint else m.furthestHint
         } else m.furthestHint;
-    cellSet(ctxCell, CursorCtx {
+    let nextCtx = CursorCtx {
         fileId: m.fileId,
         committed: m.committed,
         nl: m.nl,
@@ -449,13 +519,16 @@ pub def ctxFailSpan(
         furthestExpected: if (updateFurthest) expected else m.furthestExpected,
         furthestHint: nextFurthestHint,
         diagsRev: m.diagsRev,
-    });
-    putSpanMeta(ctxCell, SpanMeta {
+    };
+    cellSet(ctxCell, nextCtx);
+    let nextMeta = SpanMeta {
         hasErrEnd: true,
         hasFurthestEnd: if (updateFurthest) true else sc.hasFurthestEnd,
         errEnd: clampedEnd,
         furthestEnd: if (updateFurthest) clampedEnd else sc.furthestEnd,
-    });
+    };
+    if (isFreshCtx && startOff >= 0) insertFreshSpanMeta(ctxCell, nextCtx, nextMeta)
+    else putSpanMeta(ctxCell, nextMeta);
     Err(ParseFail(startOff))
 }
 
@@ -712,79 +785,289 @@ data TokAuxEntry {
     },
 }
 
-data TokAuxStore {
-    TokAuxStore {
-        front: List TokAuxEntry,
-        frontLen: Int,
-        back: List TokAuxEntry,
+data SavedPushSnap {
+    SavedPushSnap {
+        idx: Int,
+        lastEnd: Int,
+        psLen: Int,
+        headSpan: Span,
+        headNl: Bool,
+        headDesc: String,
+        stamps: List Int64,
     },
 }
 
-def gTokAux: Cell TokAuxStore =
-    cellNew(TokAuxStore { front: Nil, frontLen: 0, back: Nil })
-
-def gCustomEof: Cell TokAuxStore =
-    cellNew(TokAuxStore { front: Nil, frontLen: 0, back: Nil })
-
-def findTokAuxInList(xs: List TokAuxEntry, target: Cell Int): Option TokAuxEntry = match xs {
-    Nil -> None,
-    Cons(e, rest) ->
-        if (sameIntCell(e.idxCell, target)) Some(e)
-        else findTokAuxInList(rest, target),
+data PushAuxEntry {
+    PushAuxEntry {
+        idxCell: Cell Int,
+        stamps: Cell (List Int64),
+        snaps: Cell (List SavedPushSnap),
+    },
 }
 
-def putInTokStore(store: Cell TokAuxStore, entry: TokAuxEntry): Void = {
-    let st = cellGet(store);
-    if (st.frontLen < 4096) {
-        cellSet(store, TokAuxStore {
-            front: Cons(entry, st.front),
-            frontLen: st.frontLen + 1,
-            back: st.back,
-        })
-    } else {
-        cellSet(store, TokAuxStore {
-            front: Cons(entry, Nil),
-            frontLen: 1,
-            back: st.front,
-        })
+def makeTokBucketsLoop(arr: MutArray (Vec TokAuxEntry), i: Int): Void =
+    if (i >= 64) ()
+    else {
+        let empty: Vec TokAuxEntry = vecNew();
+        arraySet(arr, i, empty);
+        makeTokBucketsLoop(arr, i + 1)
     }
+
+def initTokBuckets(): ImmArray (Vec TokAuxEntry) = {
+    let first: Vec TokAuxEntry = vecNew();
+    let arr = arrayNew(64, first);
+    makeTokBucketsLoop(arr, 1);
+    arrayFreeze(arr)
 }
 
-def lookupInTokStore(store: Cell TokAuxStore, idxCell: Cell Int): Option TokAuxEntry = {
-    let st = cellGet(store);
-    match st.front {
-        Cons(h, rest) ->
-            if (sameIntCell(h.idxCell, idxCell)) Some(h)
-            else match findTokAuxInList(rest, idxCell) {
-                Some(hit) -> Some(hit),
-                None -> match findTokAuxInList(st.back, idxCell) {
+def makePushBucketsLoop(arr: MutArray (Vec PushAuxEntry), i: Int): Void =
+    if (i >= 64) ()
+    else {
+        let empty: Vec PushAuxEntry = vecNew();
+        arraySet(arr, i, empty);
+        makePushBucketsLoop(arr, i + 1)
+    }
+
+def initPushBuckets(): ImmArray (Vec PushAuxEntry) = {
+    let first: Vec PushAuxEntry = vecNew();
+    let arr = arrayNew(64, first);
+    makePushBucketsLoop(arr, 1);
+    arrayFreeze(arr)
+}
+
+def gLazyBucketsOpt: Cell (Option (ImmArray (Vec TokAuxEntry))) = cellNew(None)
+def gLazyCount: Cell Int = cellNew(0)
+def gLazyMru: Cell (Option TokAuxEntry) = cellNew(None)
+
+def gCustomEofBucketsOpt: Cell (Option (ImmArray (Vec TokAuxEntry))) = cellNew(None)
+def gCustomEofCount: Cell Int = cellNew(0)
+def gCustomEofMru: Cell (Option TokAuxEntry) = cellNew(None)
+
+def gPushBucketsOpt: Cell (Option (ImmArray (Vec PushAuxEntry))) = cellNew(None)
+def gPushCount: Cell Int = cellNew(0)
+def gPushMru: Cell (Option PushAuxEntry) = cellNew(None)
+def gNextPushStamp: Cell Int64 = cellNew(intToI64(0))
+
+def getTokBuckets(slot: Cell (Option (ImmArray (Vec TokAuxEntry)))): ImmArray (Vec TokAuxEntry) =
+    match cellGet(slot) {
+        Some(bs) -> bs,
+        None -> {
+            let bs = initTokBuckets();
+            cellSet(slot, Some(bs));
+            bs
+        },
+    }
+
+def getPushBuckets(): ImmArray (Vec PushAuxEntry) = match cellGet(gPushBucketsOpt) {
+    Some(bs) -> bs,
+    None -> {
+        let bs = initPushBuckets();
+        cellSet(gPushBucketsOpt, Some(bs));
+        bs
+    },
+}
+
+def tokBucketIdx(count: Int, src: String): Int = {
+    let n = strLen(src);
+    let b0 = if (n > 0) strByteAt(src, 0) else 0;
+    (count * 131 + n * 31 + b0) & 63
+}
+
+def findTokAuxInVec(v: Vec TokAuxEntry, n: Int, idx: Int, target: Cell Int): Option TokAuxEntry =
+    if (idx >= n) None
+    else match vecGet(v, idx) {
+        Some(e) ->
+            if (sameIntCell(e.idxCell, target)) Some(e)
+            else findTokAuxInVec(v, n, idx + 1, target),
+        None -> None,
+    }
+
+def putInTokBuckets(
+    slot: Cell (Option (ImmArray (Vec TokAuxEntry))),
+    cntCell: Cell Int,
+    mruCell: Cell (Option TokAuxEntry),
+    bIdx: Int,
+    entry: TokAuxEntry
+): Void = {
+    let v = immArrayGet(getTokBuckets(slot), bIdx);
+    vecPush(v, entry);
+    cellSet(cntCell, cellGet(cntCell) + 1);
+    cellSet(mruCell, Some(entry))
+}
+
+def lookupInTokBuckets(
+    slot: Cell (Option (ImmArray (Vec TokAuxEntry))),
+    cntCell: Cell Int,
+    mruCell: Cell (Option TokAuxEntry),
+    bIdx: Int,
+    idxCell: Cell Int
+): Option TokAuxEntry =
+    if (cellGet(cntCell) <= 0) None
+    else {
+        let bs = getTokBuckets(slot);
+        match cellGet(mruCell) {
+            Some(mru) ->
+                if (sameIntCell(mru.idxCell, idxCell)) Some(mru)
+                else {
+                    let v = immArrayGet(bs, bIdx);
+                    match findTokAuxInVec(v, vecLen(v), 0, idxCell) {
+                        Some(hit) -> {
+                            cellSet(mruCell, Some(hit));
+                            Some(hit)
+                        },
+                        None -> None,
+                    }
+                },
+            None -> {
+                let v = immArrayGet(bs, bIdx);
+                match findTokAuxInVec(v, vecLen(v), 0, idxCell) {
                     Some(hit) -> {
-                        putInTokStore(store, hit);
+                        cellSet(mruCell, Some(hit));
                         Some(hit)
                     },
                     None -> None,
+                }
+            },
+        }
+    }
+
+def findPushAuxInVec(v: Vec PushAuxEntry, n: Int, idx: Int, target: Cell Int): Option PushAuxEntry =
+    if (idx >= n) None
+    else match vecGet(v, idx) {
+        Some(e) ->
+            if (sameIntCell(e.idxCell, target)) Some(e)
+            else findPushAuxInVec(v, n, idx + 1, target),
+        None -> None,
+    }
+
+def lookupPushAux(s: TokCursor t): Option PushAuxEntry =
+    if (cellGet(gPushCount) <= 0) None
+    else {
+        let bs = getPushBuckets();
+        match cellGet(gPushMru) {
+            Some(mru) ->
+                if (sameIntCell(mru.idxCell, s.idx)) Some(mru)
+                else {
+                    let v = immArrayGet(bs, tokBucketIdx(s.count, s.src));
+                    match findPushAuxInVec(v, vecLen(v), 0, s.idx) {
+                        Some(hit) -> {
+                            cellSet(gPushMru, Some(hit));
+                            Some(hit)
+                        },
+                        None -> None,
+                    }
                 },
+            None -> {
+                let v = immArrayGet(bs, tokBucketIdx(s.count, s.src));
+                match findPushAuxInVec(v, vecLen(v), 0, s.idx) {
+                    Some(hit) -> {
+                        cellSet(gPushMru, Some(hit));
+                        Some(hit)
+                    },
+                    None -> None,
+                }
             },
-        Nil -> match findTokAuxInList(st.back, idxCell) {
-            Some(hit) -> {
-                putInTokStore(store, hit);
-                Some(hit)
-            },
-            None -> None,
+        }
+    }
+
+def getOrCreatePushAux(s: TokCursor t): PushAuxEntry =
+    match lookupPushAux(s) {
+        Some(pa) -> pa,
+        None -> {
+            let v = immArrayGet(getPushBuckets(), tokBucketIdx(s.count, s.src));
+            let pa = PushAuxEntry {
+                idxCell: s.idx,
+                stamps: cellNew(Nil),
+                snaps: cellNew(Nil),
+            };
+            vecPush(v, pa);
+            cellSet(gPushCount, cellGet(gPushCount) + 1);
+            cellSet(gPushMru, Some(pa));
+            pa
         },
     }
+
+def allocPushStamp(): Int64 = {
+    let next = cellGet(gNextPushStamp) + intToI64(1);
+    cellSet(gNextPushStamp, next);
+    next
 }
 
-def putTokAux(entry: TokAuxEntry): Void =
-    putInTokStore(gTokAux, entry)
+def sameInt64List(xs: List Int64, ys: List Int64): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> x == y && sameInt64List(xr, yr),
+    _ -> false,
+}
 
-def lookupTokAux(idxCell: Cell Int): Option TokAuxEntry =
-    lookupInTokStore(gTokAux, idxCell)
+def sameSavedSnapKey(
+    a: SavedPushSnap,
+    idx: Int,
+    le: Int,
+    psLen: Int,
+    hSpan: Span,
+    hNl: Bool,
+    hDesc: String
+): Bool =
+    a.idx == idx
+    && a.lastEnd == le
+    && a.psLen == psLen
+    && a.headSpan == hSpan
+    && a.headNl == hNl
+    && a.headDesc == hDesc
+
+def findSavedSnapLoop(
+    xs: List SavedPushSnap,
+    idx: Int,
+    le: Int,
+    psLen: Int,
+    hSpan: Span,
+    hNl: Bool,
+    hDesc: String
+): Option (List Int64) = match xs {
+    Nil -> None,
+    Cons(e, rest) ->
+        if (sameSavedSnapKey(e, idx, le, psLen, hSpan, hNl, hDesc)) Some(e.stamps)
+        else findSavedSnapLoop(rest, idx, le, psLen, hSpan, hNl, hDesc),
+}
+
+def upsertSavedSnapLoop(
+    xs: List SavedPushSnap,
+    entry: SavedPushSnap,
+    accRev: List SavedPushSnap
+): List SavedPushSnap = match xs {
+    Nil -> Cons(entry, listRev(accRev)),
+    Cons(e, rest) ->
+        if (sameSavedSnapKey(e, entry.idx, entry.lastEnd, entry.psLen, entry.headSpan, entry.headNl, entry.headDesc))
+            Cons(entry, listRev(accRev))
+        else upsertSavedSnapLoop(rest, entry, Cons(e, accRev)),
+}
+
+def upsertSavedSnapReplace(xs: List SavedPushSnap, entry: SavedPushSnap, accRev: List SavedPushSnap): List SavedPushSnap =
+    match xs {
+        Nil -> Cons(entry, listRev(accRev)),
+        Cons(e, rest) ->
+            if (sameSavedSnapKey(e, entry.idx, entry.lastEnd, entry.psLen, entry.headSpan, entry.headNl, entry.headDesc))
+                upsertSavedSnapReplace(rest, entry, accRev)
+            else upsertSavedSnapReplace(rest, entry, Cons(e, accRev)),
+    }
+
+def synthFreshStampsLoop(n: Int, acc: List Int64): List Int64 =
+    if (n <= 0) acc
+    else synthFreshStampsLoop(n - 1, Cons(allocPushStamp(), acc))
+
+def popOnePushStamp(s: TokCursor t): Void =
+    match lookupPushAux(s) {
+        None -> (),
+        Some(pa) -> match cellGet(pa.stamps) {
+            Cons(_, rest) -> cellSet(pa.stamps, rest),
+            Nil -> (),
+        },
+    }
 
 def tokAt(s: TokCursor t, i: Int): TokEntry t =
     if (i >= 0 && i < immArrayLen(s.tokens)) immArrayGet(s.tokens, i)
     else {
-        match lookupTokAux(s.idx) {
+        match lookupInTokBuckets(gLazyBucketsOpt, gLazyCount, gLazyMru, tokBucketIdx(s.count, s.src), s.idx) {
             Some(aux) -> match aux.deliverOpt {
                 Some(deliverAt) -> {
                     let saved = cellGet(s.pushed);
@@ -830,13 +1113,14 @@ def tokEofOffset(s: TokCursor t): Int = {
             let lastE = immArrayGet(s.tokens, s.count - 1);
             if (lastE.span.end >= base1) lastE.span.end else base1
         } else base1;
+    let bIdx = tokBucketIdx(s.count, s.src);
     let auxHit =
         if (tokLen == 0) {
-            match lookupTokAux(s.idx) {
+            match lookupInTokBuckets(gLazyBucketsOpt, gLazyCount, gLazyMru, bIdx, s.idx) {
                 Some(aux) -> Some(aux),
-                None -> lookupInTokStore(gCustomEof, s.idx),
+                None -> lookupInTokBuckets(gCustomEofBucketsOpt, gCustomEofCount, gCustomEofMru, bIdx, s.idx),
             }
-        } else lookupInTokStore(gCustomEof, s.idx);
+        } else lookupInTokBuckets(gCustomEofBucketsOpt, gCustomEofCount, gCustomEofMru, bIdx, s.idx);
     match auxHit {
         Some(aux) -> if (aux.eofOff >= base2) aux.eofOff else base2,
         None -> base2,
@@ -865,18 +1149,81 @@ def samePushedEntries(descFn: t -> String, xs: List (TokEntry t), ys: List (TokE
 }
 
 pub instance Cursor (TokCursor t)(Int, Int, List (TokEntry t)) {
-    def curSave(s: TokCursor t): (Int, Int, List (TokEntry t)) =
-        (cellGet(s.idx), cellGet(s.lastEnd), cellGet(s.pushed))
+    def curSave(s: TokCursor t): (Int, Int, List (TokEntry t)) = {
+        let i = cellGet(s.idx);
+        let le = cellGet(s.lastEnd);
+        let ps = cellGet(s.pushed);
+        match ps {
+            Nil -> (),
+            Cons(h, _) -> match lookupPushAux(s) {
+                None -> (),
+                Some(pa) -> {
+                    let descFn = s.describeTok;
+                    let snapEntry = SavedPushSnap {
+                        idx: i,
+                        lastEnd: le,
+                        psLen: listLen(ps),
+                        headSpan: h.span,
+                        headNl: h.hadNewline,
+                        headDesc: descFn(h.kind),
+                        stamps: cellGet(pa.stamps),
+                    };
+                    let prevSnaps = cellGet(pa.snaps);
+                    match prevSnaps {
+                        Cons(top, rest) ->
+                            if (sameSavedSnapKey(top, i, le, snapEntry.psLen, h.span, h.hadNewline, snapEntry.headDesc))
+                                cellSet(pa.snaps, Cons(snapEntry, rest))
+                            else cellSet(pa.snaps, upsertSavedSnapReplace(prevSnaps, snapEntry, Nil)),
+                        Nil -> cellSet(pa.snaps, Cons(snapEntry, Nil)),
+                    }
+                },
+            },
+        };
+        (i, le, ps)
+    }
     def curRestore(s: TokCursor t, snap: (Int, Int, List (TokEntry t))): Void = {
         let (i, le, ps) = snap;
         cellSet(s.idx, i);
         cellSet(s.lastEnd, le);
-        cellSet(s.pushed, ps)
+        cellSet(s.pushed, ps);
+        match lookupPushAux(s) {
+            None -> (),
+            Some(pa) -> match ps {
+                Nil -> cellSet(pa.stamps, Nil),
+                Cons(h, _) -> {
+                    let descFn = s.describeTok;
+                    let psLen = listLen(ps);
+                    match findSavedSnapLoop(cellGet(pa.snaps), i, le, psLen, h.span, h.hadNewline, descFn(h.kind)) {
+                        Some(savedStamps) -> cellSet(pa.stamps, savedStamps),
+                        None -> cellSet(pa.stamps, synthFreshStampsLoop(psLen, Nil)),
+                    }
+                },
+            },
+        }
     }
     def curMoved(s: TokCursor t, snap: (Int, Int, List (TokEntry t))): Bool = {
         let (i, le, ps) = snap;
         let descFn = s.describeTok;
-        cellGet(s.idx) != i || cellGet(s.lastEnd) != le || !samePushedEntries(descFn, cellGet(s.pushed), ps)
+        let curPs = cellGet(s.pushed);
+        if (cellGet(s.idx) != i || cellGet(s.lastEnd) != le || !samePushedEntries(descFn, curPs, ps)) true
+        else match ps {
+            Nil -> false,
+            Cons(h, _) -> match lookupPushAux(s) {
+                None -> false,
+                Some(pa) -> match findSavedSnapLoop(
+                    cellGet(pa.snaps),
+                    i,
+                    le,
+                    listLen(ps),
+                    h.span,
+                    h.hadNewline,
+                    descFn(h.kind)
+                ) {
+                    Some(savedStamps) -> !sameInt64List(cellGet(pa.stamps), savedStamps),
+                    None -> false,
+                },
+            },
+        }
     }
     def curOffset(s: TokCursor t): Int = tokCurOffsetNow(s)
     def curLastEnd(s: TokCursor t): Int = cellGet(s.lastEnd)
@@ -897,7 +1244,8 @@ pub instance Cursor (TokCursor t)(Int, Int, List (TokEntry t)) {
     def curAdvanceOne(s: TokCursor t): Void = match cellGet(s.pushed) {
         Cons(e, rest) -> {
             cellSet(s.pushed, rest);
-            cellSet(s.lastEnd, e.span.end)
+            cellSet(s.lastEnd, e.span.end);
+            popOnePushStamp(s)
         },
         Nil -> {
             let i = cellGet(s.idx);
@@ -960,7 +1308,7 @@ pub def newTokCursorLazy(
         let prev = cellGet(pushedCell);
         cellSet(pushedCell, Cons(fetchTok(i), prev))
     };
-    putTokAux(TokAuxEntry {
+    putInTokBuckets(gLazyBucketsOpt, gLazyCount, gLazyMru, tokBucketIdx(count, src), TokAuxEntry {
         idxCell: idxCell,
         eofOff: effEof,
         deliverOpt: Some(deliverAt),
@@ -998,7 +1346,7 @@ pub def newTokCursorEof(
     let effEof = if (m1 >= lastTokEnd) m1 else lastTokEnd;
     let idxCell = cellNew(0);
     if (effEof > srcLen && effEof > lastTokEnd) {
-        putInTokStore(gCustomEof, TokAuxEntry {
+        putInTokBuckets(gCustomEofBucketsOpt, gCustomEofCount, gCustomEofMru, tokBucketIdx(n, src), TokAuxEntry {
             idxCell: idxCell,
             eofOff: effEof,
             deliverOpt: None,
@@ -2536,14 +2884,18 @@ pub def peekNthTok(s: TokCursor t, k: Int): Option (TokEntry t) =
 /// Push a synthetic/split token onto the front of `s` (snapshot-safe under `<|>` / `opt` / `backtrack`).
 ///
 /// Ideal for context-sensitive splitting of `>>` into `>` + `>` when closing nested generic types.
-pub def pushToken(s: TokCursor t, entry: TokEntry t): Void =
+pub def pushToken(s: TokCursor t, entry: TokEntry t): Void = {
+    let pa = getOrCreatePushAux(s);
+    cellSet(pa.stamps, Cons(allocPushStamp(), cellGet(pa.stamps)));
     cellSet(s.pushed, Cons(entry, cellGet(s.pushed)))
+}
 
 /// Consume and return the next `TokEntry t`, or fail at EOF.
 pub def bumpTok(s: TokCursor t): Result (TokEntry t) ParseFail = match cellGet(s.pushed) {
     Cons(e, rest) -> {
         cellSet(s.pushed, rest);
         cellSet(s.lastEnd, e.span.end);
+        popOnePushStamp(s);
         Ok(e)
     },
     Nil -> {
