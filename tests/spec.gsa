@@ -9,8 +9,9 @@ use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
 use std.json.{parse as jsonParse, stringify as jsonStringify}
 use parsec.{
     Parser, ByteParser, TokParser, ByteCursor, TokEntry, TokCursor,
-    Span, Spanned, ParseFail, ParseError, InfixInfo,
-    spanNew, unionSpan,
+    Span, Spanned, ParseFail, ParseError, CursorCtx, InfixInfo,
+    spanNew, spanFile, unionSpan,
+    newByteCursor, newTokCursor, finishErrorFor,
     byteSrc, byteLen, bytePos, byteSetPos, bytePeek, byteFail,
     eatChar, eatTag, eatSymbol, expectSymbol, lex,
     skipTrivia, tokenize,
@@ -1023,6 +1024,53 @@ def main(): Void = {
     match parse(bracketInts, "[10 20]") {
         Ok(_) -> assertEqStr("sepEndByUntil_missing_sep", "Err", "Ok"),
         Err(e) -> assertEqStr("sepEndByUntil_missing_sep", "']'", e.expected),
+    };
+
+    // (i) v0.2.3 regression checks: `CursorCtx.diagsRev`, sub-token & zero-width `failSpan`,
+    //     same-span kind-only `pushToken` `curMoved`, and `sepEndByUntil*` item `commit` propagation
+    let emptyCtx: CursorCtx = cellGet(newByteCursor("", "x", 1).ctx);
+    assertEqStr("ctx_diagsRev_field", "0", intToStr(listLen(emptyCtx.diagsRev)));
+
+    let wordEnt = TokEntry { kind: "word", span: spanFile(1, 0, 4), hadNewline: false };
+    let wordCur = newTokCursor("word", arrayFreeze(arrayNew(1, wordEnt)), "file", 1, (x: String) -> x);
+    commit(wordCur);
+    let _: Result Int ParseFail = failSpan(wordCur, spanFile(1, 0, 2), "explicit", "");
+    let subErr = finishErrorFor(wordCur);
+    assertEqStr("failSpan_sub_tok", "0:2:wo", intToStr(subErr.offset) + ":" + intToStr(subErr.endOffset) + ":" + subErr.nearText);
+    let _: Result Int ParseFail = failSpan(wordCur, spanFile(1, 0, 0), "explicit", "");
+    let zwErr = finishErrorFor(wordCur);
+    assertEqStr("failSpan_zero_tok", "0:0:", intToStr(zwErr.offset) + ":" + intToStr(zwErr.endOffset) + ":" + zwErr.nearText);
+    let altSpanCur = newByteCursor("word", "file", 1);
+    let firstSpanP: ByteParser Int = (q: ByteCursor) -> failSpan(q, spanFile(1, 0, 4), "first", "");
+    let secondSpanP: ByteParser Int = (q: ByteCursor) -> failSpan(q, spanFile(1, 0, 2), "second", "hint2");
+    let _ = (backtrack(firstSpanP) <|> secondSpanP)(altSpanCur);
+    let altSpanErr = finishErrorFor(altSpanCur);
+    assertEqStr("failSpan_alt_sync", "second:0:2:wo", altSpanErr.expected + ":" + intToStr(altSpanErr.offset) + ":" + intToStr(altSpanErr.endOffset) + ":" + altSpanErr.nearText);
+
+    let reclassCur = newTokCursor("abc", arrayFreeze(arrayNew(1, TokEntry { kind: "abc", span: spanFile(1, 0, 3), hadNewline: true })), "expr", 1, (x: String) -> x);
+    let reclassStep = (c: TokCursor String) -> {
+        let ent = bumpTok(c)?;
+        if (ent.kind == "abc") pushToken(c, TokEntry { kind: "bc", span: spanFile(1, 0, 3), hadNewline: true }) else ();
+        Ok(ent.kind)
+    };
+    match many(reclassStep)(reclassCur) {
+        Ok(xs) -> assertEqStr("tok_reclassify_same_span_many", "2", intToStr(listLen(xs))),
+        Err(_) -> assertEqStr("tok_reclassify_same_span_many", "2", "Err"),
+    };
+
+    let cutItem: ByteParser Int = (s: ByteCursor) -> {
+        let _ = char('a')(s)?;
+        commit(s);
+        Ok(1)
+    };
+    let cutFallback = value(9, tag("a,?"));
+    match parse(value(1, sepEndByUntil(cutItem, char(','), char(']'))) <|> cutFallback, "a,?") {
+        Ok(n) -> assertEqStr("sepEndByUntil_item_commit", "err@2", intToStr(n)),
+        Err(e) -> assertEqStr("sepEndByUntil_item_commit", "err@2", "err@" + intToStr(e.offset)),
+    };
+    match parse(value(1, sepEndByUntilVec(cutItem, char(','), char(']'))) <|> cutFallback, "a,?") {
+        Ok(n) -> assertEqStr("sepEndByUntilVec_item_commit", "err@2", intToStr(n)),
+        Err(e) -> assertEqStr("sepEndByUntilVec_item_commit", "err@2", "err@" + intToStr(e.offset)),
     };
 
     printLn("parsec v0.2 spec: all assertions passed!")
