@@ -1,5 +1,5 @@
 name = "parsec"
-version = "0.2.2"
+version = "0.2.3"
 src_dir = "src"
 tests = ["tests/spec.gsa"]
 benches = ["benches/bench_parsec.gsa"]
