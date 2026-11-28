@@ -1,4 +1,4 @@
-/// Geisha-native, compiler-grade parser combinators (`parsec` v0.2.6).
+/// Geisha-native, compiler-grade parser combinators (`parsec` v0.3.0).
 ///
 /// Submodules:
 /// - `parsec.core`: Zero-SIMD generic combinators, `pratt`, `recover`, `Span`, & `TokCursor t`

@@ -1,4 +1,4 @@
-# parsec.gsa (`v0.2.6`)
+# parsec.gsa (`v0.3.0`)
 
 Zero-dependency, Geisha-native, compiler-grade parser combinators for `native`, `wasm32`, `js`, and `ios`.
 
@@ -25,7 +25,7 @@ Add `parsec` to your `geisha.toml`:
 
 ```toml
 [deps]
-parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.2.6" }
+parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.3.0" }
 ```
 
 ## Quick Example (Direct-Style `?` + `pratt` + `recover`)
@@ -69,7 +69,7 @@ def parseLet(s: ByteCursor): Result (String, Int) ParseFail = {
 
 ## Benchmarks (`geisha bench`, Apple Silicon)
 
-| Benchmark | `std.json` (hand-written) | `parsec v0.2` |
+| Benchmark | `std.json` (hand-written) | `parsec v0.3` |
 | --- | ---: | ---: |
 | 1,000-string JSON array (`sepByVec(quotedString, ...)`) | 126.4 µs | **21.7 µs (5.8× faster)** |
 | 1,000-string JSON array (`sepByVec(quotedStringSpan, ...)`) | 126.4 µs | **13.2 µs (9.6× faster)** |
@@ -77,6 +77,16 @@ def parseLet(s: ByteCursor): Result (String, Int) ParseFail = {
 | 17.8 KB nested JSON (200 objects, full DOM) | 67.1 µs (~265 MB/s) | **57.7 µs (~309 MB/s, min 55.8 µs)** |
 | 64 KB identifier stream (`takeWhileChars` SIMD LUT) | — | **5.13 µs (~12.8 GB/s)** |
 | Arithmetic expression (`prattInfix` + direct `?`) | — | **445 ns (2.25M ops/s)** |
+
+## Migrating from `v0.2.x` to `v0.3.0`
+
+`v0.3.0` moves all explicit diagnostic spans, lazy token readers, custom EOF offsets, and 64-bit monotonic `pushToken` stamps directly onto their owner values (`CursorCtx`, `TokCursor`, `TokSnap`), eliminating all global mutable state so discarded cursors/closures are immediately collected by GC and `curSave` / `curMoved` remain strictly `O(1)` regardless of parse history.
+
+- **Unchanged (100% source-compatible)**: `Parser`, `ByteParser`, `TokParser`, the 10-method `Cursor` concept, 4-field `ByteCursor`, `newByteCursor`, `newTokCursor`, `newTokCursorEof`, `newTokCursorLazy`, `parse*`, `parseTokens*`, `tokenize*`, and all combinators / scanners.
+- **Low-level struct & snapshot updates**:
+  1. **`CursorCtx` (`aux: CursorAux` + `ctxDiagsRev`)**: `CursorCtx` stays within Geisha's 64-byte register unboxing budget by storing rare explicit span endpoints (`failSpan` / `ctxFailSpan`) and recovered diagnostics in `aux: CursorAux` (`AuxNil` on normal parses). Replace direct `ctx.diagsRev` field reads with `ctxDiagsRev(ctx)` (and use `ctxErrEnd(ctx)` / `ctxFurthestEnd(ctx)` to inspect explicit span endpoints).
+  2. **`TokSnap t` (`curSave` on `TokCursor t`)**: `Cursor (TokCursor t) (TokSnap t)` replaces the raw 3-tuple `(Int, Int, List (TokEntry t))` with the 24-byte unboxed `TokSnap { idx, lastEnd, pushed, stamps }` struct so multiple simultaneously live snapshots at the same span/description remain `O(1)` distinguishable without requiring `Eq t`. Read `tokSnapIdx(snap)`, `tokSnapLastEnd(snap)`, `tokSnapPushed(snap)` (or annotate `let snap: TokSnap T = curSave(c)` before reading `.idx`) instead of tuple destructuring.
+  3. **`TokCursor t` struct literal**: `TokCursor` now owns `eofOff: Int`, `pushStamps: Cell (List Int64)`, `nextStamp: Cell Int64`, and `fetchTok: Option (Int -> TokEntry t)` directly; prefer `newTokCursor`, `newTokCursorEof`, or `newTokCursorLazy` over raw struct literals.
 
 ## Verification
 
