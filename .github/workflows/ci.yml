@@ -31,7 +31,14 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang lld xz-utils curl ca-certificates z3
+          sudo apt-get install -y clang lld xz-utils curl ca-certificates python3-pip
+          python3 -m pip install --break-system-packages z3-solver || python3 -m pip install z3-solver
+          Z3_SCRIPTS="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts", "posix_user"))')"
+          if [ -x "$Z3_SCRIPTS/z3" ]; then echo "$Z3_SCRIPTS" >> "$GITHUB_PATH"; fi
+          if [ -x "$HOME/.local/bin/z3" ]; then echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
+          export PATH="$Z3_SCRIPTS:$HOME/.local/bin:$PATH"
+          command -v z3
+          z3 --version
 
       - name: Install LLVM, Wasm32 & Z3 toolchain (macOS)
         if: runner.os == 'macOS'
