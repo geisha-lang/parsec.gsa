@@ -195,13 +195,6 @@ def makeAux(errEnd: Int, furthestEnd: Int, diagsRev: List ParseError): CursorAux
         AuxState(errEnd, furthestEnd, diagsRev, AuxNil)
     }
 
-def syncAuxFurthestToErr(aux: CursorAux): CursorAux = match aux {
-    AuxNil -> AuxNil,
-    AuxState(errEnd, furthestEnd, diagsRev, _) ->
-        if (furthestEnd == errEnd) aux
-        else makeAux(errEnd, errEnd, diagsRev),
-}
-
 /// Return the reverse-chronological list of recovered `ParseError`s stored in `ctx`.
 pub def ctxDiagsRev(ctx: CursorCtx): List ParseError = match ctx.aux {
     AuxNil -> Nil,
@@ -225,7 +218,7 @@ pub def newCursorCtx(sourceName: String, fileId: Int): Cell CursorCtx =
         fileId: fileId,
         committed: false,
         nl: false,
-        errPos: 0,
+        errPos: -1,
         furthestPos: -1,
         sourceName: sourceName,
         errExpected: "valid input",
@@ -278,38 +271,50 @@ pub def ctxSetNl(ctxCell: Cell CursorCtx, nlFlag: Bool): Void = {
     } else ()
 }
 
+def candidateBeats(
+    newPos: Int,
+    newHint: String,
+    newEnd: Int,
+    prevPos: Int,
+    prevHint: String,
+    prevEnd: Int
+): Bool =
+    if (newPos < 0) false
+    else if (prevPos < 0 || newPos > prevPos) true
+    else if (newPos < prevPos) false
+    else {
+        let newHasH = strLen(newHint) > 0;
+        let prevHasH = strLen(prevHint) > 0;
+        if (newHasH != prevHasH) newHasH
+        else newEnd >= prevEnd
+    }
+
 pub def ctxFailAt(ctxCell: Cell CursorCtx, offset: Int, expected: String, hint: String): Result a ParseFail = {
+    let baseOff = if (offset < 0) 0 else offset;
     let m = cellGet(ctxCell);
-    let strictlyFurther = offset > m.furthestPos;
-    let samePos = offset == m.furthestPos;
-    let updateFurthest = strictlyFurther || (samePos && (strLen(hint) > 0 || strLen(m.furthestHint) == 0));
-    let nextFurthestHint =
-        if (strictlyFurther) hint
-        else if (samePos) {
-            if (strLen(hint) > 0) hint else m.furthestHint
-        } else m.furthestHint;
+    let (_, prevFurthestEnd, diagsRev) = auxParts(m.aux);
+    let updateFurthest = candidateBeats(baseOff, hint, -1, m.furthestPos, m.furthestHint, prevFurthestEnd);
+    let nextFe = if (updateFurthest) -1 else prevFurthestEnd;
     let nextAux = match m.aux {
         AuxNil -> AuxNil,
-        AuxState(errEnd, furthestEnd, diagsRev, _) -> {
-            let nextFe = if (updateFurthest) -1 else furthestEnd;
+        AuxState(errEnd, furthestEnd, _, _) ->
             if (errEnd < 0 && nextFe == furthestEnd) m.aux
-            else makeAux(-1, nextFe, diagsRev)
-        },
+            else makeAux(-1, nextFe, diagsRev),
     };
     cellSet(ctxCell, CursorCtx {
         fileId: m.fileId,
         committed: m.committed,
         nl: m.nl,
-        errPos: offset,
-        furthestPos: if (updateFurthest) offset else m.furthestPos,
+        errPos: baseOff,
+        furthestPos: if (updateFurthest) baseOff else m.furthestPos,
         sourceName: m.sourceName,
         errExpected: expected,
         errHint: hint,
         furthestExpected: if (updateFurthest) expected else m.furthestExpected,
-        furthestHint: nextFurthestHint,
+        furthestHint: if (updateFurthest) hint else m.furthestHint,
         aux: nextAux,
     });
-    Err(ParseFail(offset))
+    Err(ParseFail(baseOff))
 }
 
 pub def ctxFailSpan(
@@ -323,16 +328,7 @@ pub def ctxFailSpan(
     let clampedEnd = if (endOff < baseStart) baseStart else endOff;
     let m = cellGet(ctxCell);
     let (_, prevFurthestEnd, diagsRev) = auxParts(m.aux);
-    let strictlyFurther = startOff > m.furthestPos;
-    let samePos = startOff == m.furthestPos;
-    let updateFurthest =
-        strictlyFurther
-        || (samePos && (strLen(hint) > 0 || strLen(m.furthestHint) == 0 || clampedEnd > prevFurthestEnd));
-    let nextFurthestHint =
-        if (strictlyFurther) hint
-        else if (samePos) {
-            if (strLen(hint) > 0) hint else m.furthestHint
-        } else m.furthestHint;
+    let updateFurthest = candidateBeats(baseStart, hint, clampedEnd, m.furthestPos, m.furthestHint, prevFurthestEnd);
     let nextAux = makeAux(
         clampedEnd,
         if (updateFurthest) clampedEnd else prevFurthestEnd,
@@ -342,16 +338,16 @@ pub def ctxFailSpan(
         fileId: m.fileId,
         committed: m.committed,
         nl: m.nl,
-        errPos: startOff,
-        furthestPos: if (updateFurthest) startOff else m.furthestPos,
+        errPos: baseStart,
+        furthestPos: if (updateFurthest) baseStart else m.furthestPos,
         sourceName: m.sourceName,
         errExpected: expected,
         errHint: hint,
         furthestExpected: if (updateFurthest) expected else m.furthestExpected,
-        furthestHint: nextFurthestHint,
+        furthestHint: if (updateFurthest) hint else m.furthestHint,
         aux: nextAux,
     });
-    Err(ParseFail(startOff))
+    Err(ParseFail(baseStart))
 }
 
 pub def curFailAt(s: s, offset: Int, expected: String, hint: String): Result a ParseFail =
@@ -366,67 +362,195 @@ pub def curFailSpan(
 ): Result a ParseFail =
     ctxFailSpan(curCtx(s), startOff, endOff, expected, hint)
 
-def curOverrideExpectedAt(s: s, entryOff: Int, expected: String): Void = {
-    let ctxCell = curCtx(s);
+def resetBranchErr(ctxCell: Cell CursorCtx, committedFlag: Bool): Void = {
     let m = cellGet(ctxCell);
-    if (m.errPos == entryOff) {
-        let updateFurthest = entryOff >= m.furthestPos;
+    let (errEnd, furthestEnd, diagsRev) = auxParts(m.aux);
+    if (m.committed != committedFlag || m.errPos >= 0 || errEnd >= 0) {
         cellSet(ctxCell, CursorCtx {
             fileId: m.fileId,
-            committed: m.committed,
+            committed: committedFlag,
             nl: m.nl,
-            errPos: m.errPos,
-            furthestPos: if (updateFurthest) entryOff else m.furthestPos,
+            errPos: -1,
+            furthestPos: m.furthestPos,
             sourceName: m.sourceName,
-            errExpected: expected,
-            errHint: m.errHint,
-            furthestExpected: if (updateFurthest) expected else m.furthestExpected,
-            furthestHint: if (entryOff > m.furthestPos) m.errHint else m.furthestHint,
-            aux: if (updateFurthest) syncAuxFurthestToErr(m.aux) else m.aux,
+            errExpected: "valid input",
+            errHint: "",
+            furthestExpected: m.furthestExpected,
+            furthestHint: m.furthestHint,
+            aux: makeAux(-1, furthestEnd, diagsRev),
         })
     } else ()
 }
 
-def curOverrideHintAt(s: s, entryOff: Int, hint: String): Void = {
-    let ctxCell = curCtx(s);
+def restoreSavedCtxClean(ctxCell: Cell CursorCtx, savedCtx: CursorCtx): Void = {
+    let (savedErrEnd, savedFurthestEnd, savedDiags) = auxParts(savedCtx.aux);
+    if (savedCtx.errPos < 0 && savedErrEnd < 0) {
+        cellSet(ctxCell, savedCtx)
+    } else {
+        cellSet(ctxCell, CursorCtx {
+            fileId: savedCtx.fileId,
+            committed: savedCtx.committed,
+            nl: savedCtx.nl,
+            errPos: -1,
+            furthestPos: savedCtx.furthestPos,
+            sourceName: savedCtx.sourceName,
+            errExpected: "valid input",
+            errHint: "",
+            furthestExpected: savedCtx.furthestExpected,
+            furthestHint: savedCtx.furthestHint,
+            aux: makeAux(-1, savedFurthestEnd, savedDiags),
+        })
+    }
+}
+
+def ensureErrRecorded(ctxCell: Cell CursorCtx, fail: ParseFail): ParseFail = {
+    let ParseFail(rawOff) = fail;
+    let off = if (rawOff < 0) 0 else rawOff;
     let m = cellGet(ctxCell);
-    if (m.errPos == entryOff) {
-        let updateFurthest = entryOff >= m.furthestPos;
+    if (m.errPos >= 0 && rawOff == m.errPos) {
+        fail
+    } else {
+        let (_, prevFurthestEnd, diagsRev) = auxParts(m.aux);
+        let updateFurthest = candidateBeats(off, "", -1, m.furthestPos, m.furthestHint, prevFurthestEnd);
+        let nextFe = if (updateFurthest) -1 else prevFurthestEnd;
         cellSet(ctxCell, CursorCtx {
             fileId: m.fileId,
             committed: m.committed,
             nl: m.nl,
-            errPos: m.errPos,
-            furthestPos: if (updateFurthest) entryOff else m.furthestPos,
+            errPos: off,
+            furthestPos: if (updateFurthest) off else m.furthestPos,
             sourceName: m.sourceName,
-            errExpected: m.errExpected,
-            errHint: hint,
-            furthestExpected: if (entryOff > m.furthestPos) m.errExpected else m.furthestExpected,
-            furthestHint: if (updateFurthest) hint else m.furthestHint,
-            aux: if (updateFurthest) syncAuxFurthestToErr(m.aux) else m.aux,
+            errExpected: "valid input",
+            errHint: "",
+            furthestExpected: if (updateFurthest) "valid input" else m.furthestExpected,
+            furthestHint: if (updateFurthest) "" else m.furthestHint,
+            aux: makeAux(-1, nextFe, diagsRev),
+        });
+        ParseFail(off)
+    }
+}
+
+def swallowBranchFail(ctxCell: Cell CursorCtx, fail: ParseFail, committedFlag: Bool): Void = {
+    let ParseFail(rawOff) = fail;
+    let off = if (rawOff < 0) 0 else rawOff;
+    let m = cellGet(ctxCell);
+    let (errEnd, prevFurthestEnd, diagsRev) = auxParts(m.aux);
+    let isBare = m.errPos < 0 || rawOff != m.errPos;
+    let updateF = isBare && candidateBeats(off, "", -1, m.furthestPos, m.furthestHint, prevFurthestEnd);
+    let nextFe = if (updateF) -1 else prevFurthestEnd;
+    if (m.committed != committedFlag || m.errPos >= 0 || errEnd >= 0 || updateF) {
+        cellSet(ctxCell, CursorCtx {
+            fileId: m.fileId,
+            committed: committedFlag,
+            nl: m.nl,
+            errPos: -1,
+            furthestPos: if (updateF) off else m.furthestPos,
+            sourceName: m.sourceName,
+            errExpected: "valid input",
+            errHint: "",
+            furthestExpected: if (updateF) "valid input" else m.furthestExpected,
+            furthestHint: if (updateF) "" else m.furthestHint,
+            aux: makeAux(-1, nextFe, diagsRev),
         })
     } else ()
 }
 
-def curOverrideBothAt(s: s, entryOff: Int, expected: String, hint: String): Void = {
+def runScopedOverride(
+    s: s,
+    p: Parser s a,
+    overrideExp: Bool,
+    newExp: String,
+    overrideHint: Bool,
+    newHint: String
+): Result a ParseFail = {
+    let entryOff = curOffset(s);
     let ctxCell = curCtx(s);
-    let m = cellGet(ctxCell);
-    if (m.errPos == entryOff) {
-        let updateFurthest = entryOff >= m.furthestPos;
-        cellSet(ctxCell, CursorCtx {
-            fileId: m.fileId,
-            committed: m.committed,
-            nl: m.nl,
-            errPos: m.errPos,
-            furthestPos: if (updateFurthest) entryOff else m.furthestPos,
-            sourceName: m.sourceName,
-            errExpected: expected,
-            errHint: hint,
-            furthestExpected: if (updateFurthest) expected else m.furthestExpected,
-            furthestHint: if (updateFurthest) hint else m.furthestHint,
-            aux: if (updateFurthest) syncAuxFurthestToErr(m.aux) else m.aux,
-        })
-    } else ()
+    let outer = cellGet(ctxCell);
+    let (_, outerFurthestEnd, outerDiags) = auxParts(outer.aux);
+    let oPos = outer.furthestPos;
+    let oExp = outer.furthestExpected;
+    let oHint = outer.furthestHint;
+    let oEnd = outerFurthestEnd;
+    cellSet(ctxCell, CursorCtx {
+        fileId: outer.fileId,
+        committed: outer.committed,
+        nl: outer.nl,
+        errPos: -1,
+        furthestPos: -1,
+        sourceName: outer.sourceName,
+        errExpected: "valid input",
+        errHint: "",
+        furthestExpected: "valid input",
+        furthestHint: "",
+        aux: makeAux(-1, -1, outerDiags),
+    });
+    match p(s) {
+        Ok(v) -> {
+            let inner = cellGet(ctxCell);
+            let (_, innerFurthestEnd, innerDiags) = auxParts(inner.aux);
+            let innerWins = candidateBeats(inner.furthestPos, inner.furthestHint, innerFurthestEnd, oPos, oHint, oEnd);
+            let fPos = if (innerWins) inner.furthestPos else oPos;
+            let fExp = if (innerWins) inner.furthestExpected else oExp;
+            let fHint = if (innerWins) inner.furthestHint else oHint;
+            let fEnd = if (innerWins) innerFurthestEnd else oEnd;
+            cellSet(ctxCell, CursorCtx {
+                fileId: inner.fileId,
+                committed: inner.committed,
+                nl: inner.nl,
+                errPos: -1,
+                furthestPos: fPos,
+                sourceName: inner.sourceName,
+                errExpected: "valid input",
+                errHint: "",
+                furthestExpected: fExp,
+                furthestHint: fHint,
+                aux: makeAux(-1, fEnd, innerDiags),
+            });
+            Ok(v)
+        },
+        Err(e) -> {
+            let ParseFail(rawFailOff) = e;
+            let failOff = if (rawFailOff < 0) 0 else rawFailOff;
+            let inner = cellGet(ctxCell);
+            let (innerErrEnd, innerFurthestEnd, innerDiags) = auxParts(inner.aux);
+            let innerHasErr = inner.errPos >= 0 && rawFailOff == inner.errPos;
+            let effErrPos = if (innerHasErr) inner.errPos else failOff;
+            let effErrExp0 = if (innerHasErr) inner.errExpected else "valid input";
+            let effErrHint0 = if (innerHasErr) inner.errHint else "";
+            let effErrEnd = if (innerHasErr) innerErrEnd else -1;
+            let errAtEntry = effErrPos == entryOff;
+            let resErrExp = if (errAtEntry && overrideExp) newExp else effErrExp0;
+            let resErrHint = if (errAtEntry && overrideHint) newHint else effErrHint0;
+            let useEffForF =
+                if (innerHasErr) inner.furthestPos < 0
+                else candidateBeats(effErrPos, effErrHint0, effErrEnd, inner.furthestPos, inner.furthestHint, innerFurthestEnd);
+            let iPos = if (useEffForF) effErrPos else inner.furthestPos;
+            let iExp0 = if (useEffForF) effErrExp0 else inner.furthestExpected;
+            let iHint0 = if (useEffForF) effErrHint0 else inner.furthestHint;
+            let iEnd = if (useEffForF) effErrEnd else innerFurthestEnd;
+            let wExp = if (iPos == entryOff && overrideExp) newExp else iExp0;
+            let wHint = if (iPos == entryOff && overrideHint) newHint else iHint0;
+            let innerWins = candidateBeats(iPos, wHint, iEnd, oPos, oHint, oEnd);
+            let fPos = if (innerWins) iPos else oPos;
+            let fExp = if (innerWins) wExp else oExp;
+            let fHint = if (innerWins) wHint else oHint;
+            let fEnd = if (innerWins) iEnd else oEnd;
+            cellSet(ctxCell, CursorCtx {
+                fileId: inner.fileId,
+                committed: inner.committed,
+                nl: inner.nl,
+                errPos: effErrPos,
+                furthestPos: fPos,
+                sourceName: inner.sourceName,
+                errExpected: resErrExp,
+                errHint: resErrHint,
+                furthestExpected: fExp,
+                furthestHint: fHint,
+                aux: makeAux(effErrEnd, fEnd, innerDiags),
+            });
+            Err(ParseFail(effErrPos))
+        },
+    }
 }
 
 pub def describeFoundByte(src: String, len: Int, offset: Int): String =
@@ -485,9 +609,10 @@ pub def finishErrorFor(s: s): ParseError = {
     let expected = if (useErr) m.errExpected else m.furthestExpected;
     let expEnd = if (useErr) errEnd else furthestEnd;
     let hint = if (useErr) m.errHint else m.furthestHint;
-    let (descEnd, src, found, descNear) = curDescribeAt(s, rawOff);
+    let baseOff = if (rawOff < 0) 0 else rawOff;
+    let (descEnd, src, found, descNear) = curDescribeAt(s, baseOff);
     let len = strLen(src);
-    let offset = if (rawOff < 0) 0 else if (len > 0 && rawOff > len) len else rawOff;
+    let offset = if (len > 0 && baseOff > len) len else baseOff;
     let (line, ls) = if (len > 0) findLineStartLoop(src, offset, 0, 1, 0) else (1, 0);
     let le = if (len > 0) findLineEndLoop(src, len, ls) else 0;
     let col = (offset - ls) + 1;
@@ -583,30 +708,6 @@ def allocCursorStamp(s: TokCursor t): Int64 = {
     next
 }
 
-def sameInt64List(xs: List Int64, ys: List Int64): Bool = match (xs, ys) {
-    (Nil, Nil) -> true,
-    (Cons(x, xr), Cons(y, yr)) -> x == y && sameInt64List(xr, yr),
-    _ -> false,
-}
-
-def sameLenEntriesStamps(ps: List (TokEntry t), sts: List Int64): Bool = match (ps, sts) {
-    (Nil, Nil) -> true,
-    (Cons(_, pr), Cons(_, sr)) -> sameLenEntriesStamps(pr, sr),
-    _ -> false,
-}
-
-def synthCursorStampsLoop(s: TokCursor t, n: Int, acc: List Int64): List Int64 =
-    if (n <= 0) acc
-    else synthCursorStampsLoop(s, n - 1, Cons(allocCursorStamp(s), acc))
-
-def alignedCursorStamps(s: TokCursor t, ps: List (TokEntry t), sts: List Int64): List Int64 =
-    match ps {
-        Nil -> Nil,
-        _ ->
-            if (sameLenEntriesStamps(ps, sts)) sts
-            else synthCursorStampsLoop(s, listLen(ps), Nil),
-    }
-
 def popOneCursorStamp(s: TokCursor t): Void = match cellGet(s.pushStamps) {
     Cons(_, rest) -> cellSet(s.pushStamps, rest),
     Nil -> (),
@@ -659,49 +760,33 @@ def tokCurOffsetNow(s: TokCursor t): Int = match cellGet(s.pushed) {
     },
 }
 
-def samePushedEntries(descFn: t -> String, xs: List (TokEntry t), ys: List (TokEntry t)): Bool = match (xs, ys) {
-    (Nil, Nil) -> true,
-    (Cons(x, xr), Cons(y, yr)) ->
-        x.span == y.span
-        && x.hadNewline == y.hadNewline
-        && descFn(x.kind) == descFn(y.kind)
-        && samePushedEntries(descFn, xr, yr),
-    _ -> false,
-}
-
 pub instance Cursor (TokCursor t)(TokSnap t) {
-    def curSave(s: TokCursor t): TokSnap t = {
-        let ps = cellGet(s.pushed);
-        let sts = match ps {
-            Nil -> Nil,
-            _ -> {
-                let rawSts = cellGet(s.pushStamps);
-                if (sameLenEntriesStamps(ps, rawSts)) rawSts
-                else {
-                    let fresh = synthCursorStampsLoop(s, listLen(ps), Nil);
-                    cellSet(s.pushStamps, fresh);
-                    fresh
-                }
-            },
-        };
-        TokSnap {
-            idx: cellGet(s.idx),
-            lastEnd: cellGet(s.lastEnd),
-            pushed: ps,
-            stamps: sts,
-        }
+    def curSave(s: TokCursor t): TokSnap t = TokSnap {
+        idx: cellGet(s.idx),
+        lastEnd: cellGet(s.lastEnd),
+        pushed: cellGet(s.pushed),
+        stamps: cellGet(s.pushStamps),
     }
     def curRestore(s: TokCursor t, snap: TokSnap t): Void = {
         cellSet(s.idx, snap.idx);
         cellSet(s.lastEnd, snap.lastEnd);
         cellSet(s.pushed, snap.pushed);
-        cellSet(s.pushStamps, alignedCursorStamps(s, snap.pushed, snap.stamps))
+        cellSet(s.pushStamps, snap.stamps)
     }
     def curMoved(s: TokCursor t, snap: TokSnap t): Bool =
-        cellGet(s.idx) != snap.idx
-        || cellGet(s.lastEnd) != snap.lastEnd
-        || !sameInt64List(cellGet(s.pushStamps), snap.stamps)
-        || !samePushedEntries(s.describeTok, cellGet(s.pushed), snap.pushed)
+        if (cellGet(s.idx) != snap.idx || cellGet(s.lastEnd) != snap.lastEnd) true
+        else match (cellGet(s.pushStamps), snap.stamps) {
+            (Cons(cs, _), Cons(ss, _)) -> cs != ss,
+            (Nil, Nil) -> match (cellGet(s.pushed), snap.pushed) {
+                (Nil, Nil) -> false,
+                (Cons(ce, _), Cons(se, _)) -> {
+                    let descFn = s.describeTok;
+                    ce.span != se.span || ce.hadNewline != se.hadNewline || descFn(ce.kind) != descFn(se.kind)
+                },
+                _ -> true,
+            },
+            _ -> true,
+        }
     def curOffset(s: TokCursor t): Int = tokCurOffsetNow(s)
     def curLastEnd(s: TokCursor t): Int = cellGet(s.lastEnd)
     def curHadNewline(s: TokCursor t): Bool = match cellGet(s.pushed) {
@@ -897,7 +982,10 @@ pub def parseTokensFile(
                 Err(finishErrorFor(s))
             }
         },
-        Err(_) -> Err(finishErrorFor(s)),
+        Err(e) -> {
+            let _ = ensureErrRecorded(s.ctx, e);
+            Err(finishErrorFor(s))
+        },
     }
 }
 
@@ -930,7 +1018,8 @@ pub def parseTokensRecovering(
             } else ();
             (Some(v), errs)
         },
-        Err(_) -> {
+        Err(e) -> {
+            let _ = ensureErrRecorded(s.ctx, e);
             let errs = drainDiags(s);
             vecPush(errs, finishErrorFor(s));
             (None, errs)
@@ -1010,14 +1099,15 @@ pub def between(openP: Parser s o, closeP: Parser s c, p: Parser s a): Parser s 
 /// Parse `openP`, then `p`, then `closeP`, attaching `closeHint` if `closeP` is missing.
 pub def delimited(openP: Parser s o, closeP: Parser s c, p: Parser s a, closeHint: String): Parser s a =
     (s: s) -> {
-        let _ = openP(s)?;
-        let res = p(s)?;
-        let entryOff = curOffset(s);
-        match closeP(s) {
-            Ok(_) -> Ok(res),
-            Err(e) -> {
-                curOverrideHintAt(s, entryOff, closeHint);
-                Err(e)
+        let ctxCell = curCtx(s);
+        match openP(s) {
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+            Ok(_) -> match p(s) {
+                Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+                Ok(res) -> {
+                    let _ = runScopedOverride(s, closeP, false, "", true, closeHint)?;
+                    Ok(res)
+                },
             },
         }
     }
@@ -1029,8 +1119,12 @@ pub def commit(s: s): Void =
 /// Commit the current branch around `p`: outer `<|>` / `choice` / `opt` / `many*` will NOT backtrack.
 pub def cut(p: Parser s a): Parser s a =
     (s: s) -> {
-        ctxSetCommitted(curCtx(s), true);
-        p(s)
+        let ctxCell = curCtx(s);
+        ctxSetCommitted(ctxCell, true);
+        match p(s) {
+            Ok(v) -> Ok(v),
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+        }
     }
 
 /// Ordered choice: try `p1`; on uncommitted failure, rewind cursor and try `p2`.
@@ -1039,18 +1133,24 @@ pub def orElse(p1: Parser s a, p2: Parser s a): Parser s a =
         let snap = curSave(s);
         let ctxCell = curCtx(s);
         let savedCommitted = ctxIsCommitted(ctxCell);
-        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        resetBranchErr(ctxCell, false);
         match p1(s) {
             Ok(v) -> {
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
                 Ok(v)
             },
             Err(e) -> {
-                if (ctxIsCommitted(ctxCell)) Err(e)
+                if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
                 else {
                     curRestore(s, snap);
-                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
-                    p2(s)
+                    swallowBranchFail(ctxCell, e, savedCommitted);
+                    match p2(s) {
+                        Ok(v) -> {
+                            resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
+                            Ok(v)
+                        },
+                        Err(e2) -> Err(ensureErrRecorded(ctxCell, e2)),
+                    }
                 }
             },
         }
@@ -1068,26 +1168,29 @@ def choiceLoop(
     ctxCell: Cell CursorCtx,
     savedCommitted: Bool,
     idx: Int
-): Result a ParseFail =
-    if (idx >= n) {
-        curRestore(s, snap);
-        ctxSetCommitted(ctxCell, savedCommitted);
-        Err(ParseFail(curOffset(s)))
-    } else {
-        let p = immArrayGet(fns, idx);
-        curRestore(s, snap);
-        ctxSetCommitted(ctxCell, false);
-        match p(s) {
-            Ok(v) -> {
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
-                Ok(v)
-            },
-            Err(e) -> {
-                if (ctxIsCommitted(ctxCell)) Err(e)
-                else choiceLoop(s, fns, n, snap, ctxCell, savedCommitted, idx + 1)
-            },
-        }
+): Result a ParseFail = {
+    let p = immArrayGet(fns, idx);
+    curRestore(s, snap);
+    resetBranchErr(ctxCell, false);
+    match p(s) {
+        Ok(v) -> {
+            resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
+            Ok(v)
+        },
+        Err(e) -> {
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
+            else if (idx + 1 < n) {
+                swallowBranchFail(ctxCell, e, false);
+                choiceLoop(s, fns, n, snap, ctxCell, savedCommitted, idx + 1)
+            } else {
+                let recorded = ensureErrRecorded(ctxCell, e);
+                curRestore(s, snap);
+                ctxSetCommitted(ctxCell, savedCommitted);
+                Err(recorded)
+            }
+        },
     }
+}
 
 def fillChoiceArr(ps: List (Parser s a), arr: MutArray (Parser s a), idx: Int): Void = match ps {
     Nil -> (),
@@ -1120,16 +1223,17 @@ pub def backtrack(p: Parser s a): Parser s a =
         let snap = curSave(s);
         let ctxCell = curCtx(s);
         let savedCommitted = ctxIsCommitted(ctxCell);
-        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        resetBranchErr(ctxCell, false);
         match p(s) {
             Ok(v) -> {
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
                 Ok(v)
             },
             Err(e) -> {
+                let recorded = ensureErrRecorded(ctxCell, e);
                 curRestore(s, snap);
                 ctxSetCommitted(ctxCell, savedCommitted);
-                Err(e)
+                Err(recorded)
             },
         }
     }
@@ -1141,17 +1245,17 @@ pub def opt(p: Parser s a): Parser s (Option a) =
         let snap = curSave(s);
         let ctxCell = curCtx(s);
         let savedCommitted = ctxIsCommitted(ctxCell);
-        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        resetBranchErr(ctxCell, false);
         match p(s) {
             Ok(v) -> {
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
                 Ok(Some(v))
             },
             Err(e) -> {
-                if (ctxIsCommitted(ctxCell)) Err(e)
+                if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
                 else {
                     curRestore(s, snap);
-                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    swallowBranchFail(ctxCell, e, savedCommitted);
                     Ok(None)
                 }
             },
@@ -1164,17 +1268,17 @@ pub def optOr(p: Parser s a, fallback: a): Parser s a =
         let snap = curSave(s);
         let ctxCell = curCtx(s);
         let savedCommitted = ctxIsCommitted(ctxCell);
-        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        resetBranchErr(ctxCell, false);
         match p(s) {
             Ok(v) -> {
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                resetBranchErr(ctxCell, savedCommitted || ctxIsCommitted(ctxCell));
                 Ok(v)
             },
             Err(e) -> {
-                if (ctxIsCommitted(ctxCell)) Err(e)
+                if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
                 else {
                     curRestore(s, snap);
-                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    swallowBranchFail(ctxCell, e, savedCommitted);
                     Ok(fallback)
                 }
             },
@@ -1189,7 +1293,7 @@ pub def peek(p: Parser s a): Parser s a =
         let savedCtx = cellGet(ctxCell);
         let res = p(s);
         curRestore(s, snap);
-        cellSet(ctxCell, savedCtx);
+        restoreSavedCtxClean(ctxCell, savedCtx);
         res
     }
 
@@ -1201,7 +1305,7 @@ pub def notFollowedBy(p: Parser s a, expected: String): Parser s Void =
         let savedCtx = cellGet(ctxCell);
         let res = p(s);
         curRestore(s, snap);
-        cellSet(ctxCell, savedCtx);
+        restoreSavedCtxClean(ctxCell, savedCtx);
         match res {
             Ok(_) -> curFailAt(s, curOffset(s), expected, ""),
             Err(_) -> Ok(()),
@@ -1216,13 +1320,20 @@ pub def hadNewline(s: s): Bool =
 pub def sameLine(p: Parser s a, expected: String): Parser s a =
     (s: s) ->
     if (curHadNewline(s)) curFailAt(s, curOffset(s), expected, "")
-    else p(s)
+    else match p(s) {
+        Ok(v) -> Ok(v),
+        Err(e) -> Err(ensureErrRecorded(curCtx(s), e)),
+    }
 
 /// Require that a `\n` occurred before `p` (or cursor is at EOF), for newline-delimited items.
 pub def requireNewline(p: Parser s a, expected: String): Parser s a =
     (s: s) ->
-    if (curHadNewline(s) || curAtEnd(s)) p(s)
-    else curFailAt(s, curOffset(s), expected, "")
+    if (curHadNewline(s) || curAtEnd(s)) {
+        match p(s) {
+            Ok(v) -> Ok(v),
+            Err(e) -> Err(ensureErrRecorded(curCtx(s), e)),
+        }
+    } else curFailAt(s, curOffset(s), expected, "")
 
 /// Record the byte offset where the next token/byte starts (pair with `spanFrom(s, start)`).
 pub def mark(s: s): Int =
@@ -1240,74 +1351,57 @@ pub def spanFrom(s: s, startOffset: Int): Span = {
 pub def spanOf(p: Parser s a): Parser s (Span, a) =
     (s: s) -> {
         let start = curOffset(s);
-        let v = p(s)?;
-        Ok((spanFrom(s, start), v))
+        match p(s) {
+            Ok(v) -> Ok((spanFrom(s, start), v)),
+            Err(e) -> Err(ensureErrRecorded(curCtx(s), e)),
+        }
     }
 
 /// Run `p` and wrap its result in `Spanned { span, value }`.
 pub def spanned(p: Parser s a): Parser s (Spanned a) =
     (s: s) -> {
         let start = curOffset(s);
-        let v = p(s)?;
-        Ok(Spanned { span: spanFrom(s, start), value: v })
+        match p(s) {
+            Ok(v) -> Ok(Spanned { span: spanFrom(s, start), value: v }),
+            Err(e) -> Err(ensureErrRecorded(curCtx(s), e)),
+        }
     }
 
 /// Run `p` and combine its `Span` and value via `f(span, value)`.
 pub def mapWithSpan(p: Parser s a, f: (Span, a) -> b): Parser s b =
     (s: s) -> {
         let start = curOffset(s);
-        let v = p(s)?;
-        Ok(f(spanFrom(s, start), v))
+        match p(s) {
+            Ok(v) -> Ok(f(spanFrom(s, start), v)),
+            Err(e) -> Err(ensureErrRecorded(curCtx(s), e)),
+        }
     }
 
 /// Override `expected` when `p` fails right at its entry offset.
 pub def label(p: Parser s a, expected: String): Parser s a =
-    (s: s) -> {
-        let entryOff = curOffset(s);
-        match p(s) {
-            Ok(v) -> Ok(v),
-            Err(e) -> {
-                curOverrideExpectedAt(s, entryOff, expected);
-                Err(e)
-            },
-        }
-    }
+    (s: s) -> runScopedOverride(s, p, true, expected, false, "")
 
 /// Attach a diagnostic `hint` when `p` fails right at its entry offset.
 pub def withHint(p: Parser s a, hint: String): Parser s a =
-    (s: s) -> {
-        let entryOff = curOffset(s);
-        match p(s) {
-            Ok(v) -> Ok(v),
-            Err(e) -> {
-                curOverrideHintAt(s, entryOff, hint);
-                Err(e)
-            },
-        }
-    }
+    (s: s) -> runScopedOverride(s, p, false, "", true, hint)
 
 /// Direct-style helper: run `p(s)` and attach `expected` + `hint` if `p` fails immediately at entry.
-pub def expect(s: s, p: Parser s a, expected: String, hint: String): Result a ParseFail = {
-    let entryOff = curOffset(s);
-    match p(s) {
-        Ok(v) -> Ok(v),
-        Err(e) -> {
-            curOverrideBothAt(s, entryOff, expected, hint);
-            Err(e)
-        },
-    }
-}
+pub def expect(s: s, p: Parser s a, expected: String, hint: String): Result a ParseFail =
+    runScopedOverride(s, p, true, expected, true, hint)
 
 /// Validate `p`'s output with `pred`, rewinding and failing at `p`'s start if `pred` is `false`.
 pub def verify(p: Parser s a, pred: a -> Bool, expected: String): Parser s a =
     (s: s) -> {
         let snap = curSave(s);
         let entryOff = curOffset(s);
-        let v = p(s)?;
-        if (pred(v)) Ok(v)
-        else {
-            curRestore(s, snap);
-            curFailAt(s, entryOff, expected, "")
+        match p(s) {
+            Err(e) -> Err(ensureErrRecorded(curCtx(s), e)),
+            Ok(v) ->
+                if (pred(v)) Ok(v)
+                else {
+                    curRestore(s, snap);
+                    curFailAt(s, entryOff, expected, "")
+                },
         }
     }
 
@@ -1316,12 +1410,14 @@ pub def filterMap(p: Parser s a, f: a -> Option b, expected: String): Parser s b
     (s: s) -> {
         let snap = curSave(s);
         let entryOff = curOffset(s);
-        let v = p(s)?;
-        match f(v) {
-            Some(out) -> Ok(out),
-            None -> {
-                curRestore(s, snap);
-                curFailAt(s, entryOff, expected, "")
+        match p(s) {
+            Err(e) -> Err(ensureErrRecorded(curCtx(s), e)),
+            Ok(v) -> match f(v) {
+                Some(out) -> Ok(out),
+                None -> {
+                    curRestore(s, snap);
+                    curFailAt(s, entryOff, expected, "")
+                },
             },
         }
     }
@@ -1363,23 +1459,23 @@ def manyVecLoop(
     savedCommitted: Bool
 ): Result (Vec a) ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match p(s) {
         Ok(v) -> {
             let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
             vecPush(out, v);
             if (!curMoved(s, snap)) {
-                ctxSetCommitted(ctxCell, nextCommitted);
+                resetBranchErr(ctxCell, nextCommitted);
                 Ok(out)
             } else {
                 manyVecLoop(s, p, out, ctxCell, nextCommitted)
             }
         },
         Err(e) -> {
-            if (ctxIsCommitted(ctxCell)) Err(e)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, e, savedCommitted);
                 Ok(out)
             }
         },
@@ -1398,12 +1494,16 @@ pub def manyVec(p: Parser s a): Parser s (Vec a) =
 /// Parse one or more occurrences of `p` into a `Vec a`.
 pub def many1Vec(p: Parser s a): Parser s (Vec a) =
     (s: s) -> {
-        let first = p(s)?;
-        let out: Vec a = vecNew();
-        vecPush(out, first);
         let ctxCell = curCtx(s);
-        let savedCommitted = ctxIsCommitted(ctxCell);
-        manyVecLoop(s, p, out, ctxCell, savedCommitted)
+        match p(s) {
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+            Ok(first) -> {
+                let out: Vec a = vecNew();
+                vecPush(out, first);
+                let savedCommitted = ctxIsCommitted(ctxCell);
+                manyVecLoop(s, p, out, ctxCell, savedCommitted)
+            },
+        }
     }
 
 def manyUntilVecLoop(
@@ -1416,31 +1516,35 @@ def manyUntilVecLoop(
 ): Result (Vec a) ParseFail = {
     let snap = curSave(s);
     let savedCtx = cellGet(ctxCell);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match endP(s) {
         Ok(_) -> {
             let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
-            if (nextCommitted) ctxSetCommitted(ctxCell, true) else ();
+            resetBranchErr(ctxCell, nextCommitted);
             Ok(out)
         },
         Err(endErr) -> {
-            if (ctxIsCommitted(ctxCell)) Err(endErr)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, endErr))
             else if (curAtEnd(s)) {
                 if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
-                Err(endErr)
+                Err(ensureErrRecorded(ctxCell, endErr))
             } else {
                 curRestore(s, snap);
-                cellSet(ctxCell, savedCtx);
+                restoreSavedCtxClean(ctxCell, savedCtx);
                 if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
                 let itemSnap = curSave(s);
-                let v = p(s)?;
-                let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
-                vecPush(out, v);
-                if (!curMoved(s, itemSnap)) {
-                    ctxSetCommitted(ctxCell, nextCommitted);
-                    Ok(out)
-                } else {
-                    manyUntilVecLoop(s, p, endP, out, ctxCell, nextCommitted)
+                match p(s) {
+                    Err(itemErr) -> Err(ensureErrRecorded(ctxCell, itemErr)),
+                    Ok(v) -> {
+                        let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+                        vecPush(out, v);
+                        if (!curMoved(s, itemSnap)) {
+                            resetBranchErr(ctxCell, nextCommitted);
+                            Ok(out)
+                        } else {
+                            manyUntilVecLoop(s, p, endP, out, ctxCell, nextCommitted)
+                        }
+                    },
                 }
             }
         },
@@ -1464,23 +1568,23 @@ def manyListLoop(
     savedCommitted: Bool
 ): Result (List a) ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match p(s) {
         Ok(v) -> {
             let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
             let nextAcc = Cons(v, acc);
             if (!curMoved(s, snap)) {
-                ctxSetCommitted(ctxCell, nextCommitted);
+                resetBranchErr(ctxCell, nextCommitted);
                 Ok(listRev(nextAcc))
             } else {
                 manyListLoop(s, p, nextAcc, ctxCell, nextCommitted)
             }
         },
         Err(e) -> {
-            if (ctxIsCommitted(ctxCell)) Err(e)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, e, savedCommitted);
                 Ok(listRev(acc))
             }
         },
@@ -1498,10 +1602,14 @@ pub def many(p: Parser s a): Parser s (List a) =
 /// Parse one or more occurrences of `p` into a `List a` (self-TCO).
 pub def many1(p: Parser s a): Parser s (List a) =
     (s: s) -> {
-        let first = p(s)?;
         let ctxCell = curCtx(s);
-        let savedCommitted = ctxIsCommitted(ctxCell);
-        manyListLoop(s, p, Cons(first, Nil), ctxCell, savedCommitted)
+        match p(s) {
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+            Ok(first) -> {
+                let savedCommitted = ctxIsCommitted(ctxCell);
+                manyListLoop(s, p, Cons(first, Nil), ctxCell, savedCommitted)
+            },
+        }
     }
 
 def skipManyLoop(
@@ -1511,22 +1619,22 @@ def skipManyLoop(
     savedCommitted: Bool
 ): Result Void ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match p(s) {
         Ok(_) -> {
             let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
             if (!curMoved(s, snap)) {
-                ctxSetCommitted(ctxCell, nextCommitted);
+                resetBranchErr(ctxCell, nextCommitted);
                 Ok(())
             } else {
                 skipManyLoop(s, p, ctxCell, nextCommitted)
             }
         },
         Err(e) -> {
-            if (ctxIsCommitted(ctxCell)) Err(e)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, e, savedCommitted);
                 Ok(())
             }
         },
@@ -1544,10 +1652,14 @@ pub def skipMany(p: Parser s a): Parser s Void =
 /// Parse and discard one or more occurrences of `p` (zero allocation).
 pub def skipMany1(p: Parser s a): Parser s Void =
     (s: s) -> {
-        let _ = p(s)?;
         let ctxCell = curCtx(s);
-        let savedCommitted = ctxIsCommitted(ctxCell);
-        skipManyLoop(s, p, ctxCell, savedCommitted)
+        match p(s) {
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+            Ok(_) -> {
+                let savedCommitted = ctxIsCommitted(ctxCell);
+                skipManyLoop(s, p, ctxCell, savedCommitted)
+            },
+        }
     }
 
 def foldManyLoop(
@@ -1559,23 +1671,23 @@ def foldManyLoop(
     savedCommitted: Bool
 ): Result b ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match p(s) {
         Ok(v) -> {
             let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
             let nextAcc = step(acc, v);
             if (!curMoved(s, snap)) {
-                ctxSetCommitted(ctxCell, nextCommitted);
+                resetBranchErr(ctxCell, nextCommitted);
                 Ok(nextAcc)
             } else {
                 foldManyLoop(s, p, step, nextAcc, ctxCell, nextCommitted)
             }
         },
         Err(e) -> {
-            if (ctxIsCommitted(ctxCell)) Err(e)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, e, savedCommitted);
                 Ok(acc)
             }
         },
@@ -1599,18 +1711,20 @@ def sepByVecLoop(
     savedCommitted: Bool
 ): Result (Vec a) ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match sep(s) {
         Err(e) -> {
-            if (ctxIsCommitted(ctxCell)) Err(e)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, e, savedCommitted);
                 Ok(out)
             }
         },
         Ok(_) -> {
-            let sepCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+            let sepCut = ctxIsCommitted(ctxCell);
+            let sepCommitted = savedCommitted || sepCut;
+            resetBranchErr(ctxCell, sepCut);
             match p(s) {
                 Ok(v) -> {
                     let nextCommitted = sepCommitted || ctxIsCommitted(ctxCell);
@@ -1618,10 +1732,10 @@ def sepByVecLoop(
                     sepByVecLoop(s, p, sep, out, ctxCell, nextCommitted)
                 },
                 Err(e) -> {
-                    if (ctxIsCommitted(ctxCell)) Err(e)
+                    if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
                     else {
                         curRestore(s, snap);
-                        if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                        swallowBranchFail(ctxCell, e, savedCommitted);
                         Ok(out)
                     }
                 },
@@ -1637,13 +1751,13 @@ pub def sepByVec(p: Parser s a, sep: Parser s sepT): Parser s (Vec a) =
         let snap = curSave(s);
         let ctxCell = curCtx(s);
         let savedCommitted = ctxIsCommitted(ctxCell);
-        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        resetBranchErr(ctxCell, false);
         match p(s) {
             Err(e) -> {
-                if (ctxIsCommitted(ctxCell)) Err(e)
+                if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
                 else {
                     curRestore(s, snap);
-                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    swallowBranchFail(ctxCell, e, savedCommitted);
                     Ok(out)
                 }
             },
@@ -1658,12 +1772,16 @@ pub def sepByVec(p: Parser s a, sep: Parser s sepT): Parser s (Vec a) =
 /// Parse one or more `p` separated by `sep` into a `Vec a`.
 pub def sepBy1Vec(p: Parser s a, sep: Parser s sepT): Parser s (Vec a) =
     (s: s) -> {
-        let first = p(s)?;
-        let out: Vec a = vecNew();
-        vecPush(out, first);
         let ctxCell = curCtx(s);
-        let savedCommitted = ctxIsCommitted(ctxCell);
-        sepByVecLoop(s, p, sep, out, ctxCell, savedCommitted)
+        match p(s) {
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+            Ok(first) -> {
+                let out: Vec a = vecNew();
+                vecPush(out, first);
+                let savedCommitted = ctxIsCommitted(ctxCell);
+                sepByVecLoop(s, p, sep, out, ctxCell, savedCommitted)
+            },
+        }
     }
 
 /// Parse zero or more `p` separated by and optionally terminated by `sep` into a `Vec a`.
@@ -1694,28 +1812,30 @@ def sepByListLoop(
     savedCommitted: Bool
 ): Result (List a) ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match sep(s) {
         Err(e) -> {
-            if (ctxIsCommitted(ctxCell)) Err(e)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, e, savedCommitted);
                 Ok(listRev(acc))
             }
         },
         Ok(_) -> {
-            let sepCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+            let sepCut = ctxIsCommitted(ctxCell);
+            let sepCommitted = savedCommitted || sepCut;
+            resetBranchErr(ctxCell, sepCut);
             match p(s) {
                 Ok(v) -> {
                     let nextCommitted = sepCommitted || ctxIsCommitted(ctxCell);
                     sepByListLoop(s, p, sep, Cons(v, acc), ctxCell, nextCommitted)
                 },
                 Err(e) -> {
-                    if (ctxIsCommitted(ctxCell)) Err(e)
+                    if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
                     else {
                         curRestore(s, snap);
-                        if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                        swallowBranchFail(ctxCell, e, savedCommitted);
                         Ok(listRev(acc))
                     }
                 },
@@ -1730,13 +1850,13 @@ pub def sepBy(p: Parser s a, sep: Parser s sepT): Parser s (List a) =
         let snap = curSave(s);
         let ctxCell = curCtx(s);
         let savedCommitted = ctxIsCommitted(ctxCell);
-        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        resetBranchErr(ctxCell, false);
         match p(s) {
             Err(e) -> {
-                if (ctxIsCommitted(ctxCell)) Err(e)
+                if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
                 else {
                     curRestore(s, snap);
-                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    swallowBranchFail(ctxCell, e, savedCommitted);
                     Ok(Nil)
                 }
             },
@@ -1750,10 +1870,14 @@ pub def sepBy(p: Parser s a, sep: Parser s sepT): Parser s (List a) =
 /// Parse one or more `p` separated by `sep` into a `List a`.
 pub def sepBy1(p: Parser s a, sep: Parser s sepT): Parser s (List a) =
     (s: s) -> {
-        let first = p(s)?;
         let ctxCell = curCtx(s);
-        let savedCommitted = ctxIsCommitted(ctxCell);
-        sepByListLoop(s, p, sep, Cons(first, Nil), ctxCell, savedCommitted)
+        match p(s) {
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+            Ok(first) -> {
+                let savedCommitted = ctxIsCommitted(ctxCell);
+                sepByListLoop(s, p, sep, Cons(first, Nil), ctxCell, savedCommitted)
+            },
+        }
     }
 
 /// Parse zero or more `p` separated by and optionally terminated by `sep` into a `List a`.
@@ -1789,38 +1913,47 @@ def sepEndByUntilListLoop(
 ): Result (List a, endT) ParseFail = {
     let snap = curSave(s);
     let savedCtx = cellGet(ctxCell);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match endP(s) {
         Ok(endVal) -> {
             let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
-            if (nextCommitted) ctxSetCommitted(ctxCell, true) else ();
+            resetBranchErr(ctxCell, nextCommitted);
             Ok((listRev(accRev), endVal))
         },
         Err(endErr) -> {
-            if (ctxIsCommitted(ctxCell)) Err(endErr)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, endErr))
             else {
                 curRestore(s, snap);
-                cellSet(ctxCell, savedCtx);
+                restoreSavedCtxClean(ctxCell, savedCtx);
                 if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
-                let v = p(s)?;
-                let itemCommitted = savedCommitted || ctxIsCommitted(ctxCell);
-                let nextAcc = Cons(v, accRev);
-                let sepSnap = curSave(s);
-                let savedCtx2 = cellGet(ctxCell);
-                ctxSetCommitted(ctxCell, false);
-                match sep(s) {
-                    Ok(_) -> {
-                        let sepCommitted = itemCommitted || ctxIsCommitted(ctxCell);
-                        sepEndByUntilListLoop(s, p, sep, endP, nextAcc, ctxCell, sepCommitted)
-                    },
-                    Err(sepErr) -> {
-                        if (ctxIsCommitted(ctxCell)) Err(sepErr)
-                        else {
-                            curRestore(s, sepSnap);
-                            cellSet(ctxCell, savedCtx2);
-                            if (itemCommitted) ctxSetCommitted(ctxCell, true) else ();
-                            let endVal = endP(s)?;
-                            Ok((listRev(nextAcc), endVal))
+                match p(s) {
+                    Err(itemErr) -> Err(ensureErrRecorded(ctxCell, itemErr)),
+                    Ok(v) -> {
+                        let itemCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+                        let nextAcc = Cons(v, accRev);
+                        let sepSnap = curSave(s);
+                        let savedCtx2 = cellGet(ctxCell);
+                        resetBranchErr(ctxCell, false);
+                        match sep(s) {
+                            Ok(_) -> {
+                                let sepCommitted = itemCommitted || ctxIsCommitted(ctxCell);
+                                sepEndByUntilListLoop(s, p, sep, endP, nextAcc, ctxCell, sepCommitted)
+                            },
+                            Err(sepErr) -> {
+                                if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, sepErr))
+                                else {
+                                    curRestore(s, sepSnap);
+                                    restoreSavedCtxClean(ctxCell, savedCtx2);
+                                    if (itemCommitted) ctxSetCommitted(ctxCell, true) else ();
+                                    match endP(s) {
+                                        Err(endErr2) -> Err(ensureErrRecorded(ctxCell, endErr2)),
+                                        Ok(endVal) -> {
+                                            resetBranchErr(ctxCell, itemCommitted || ctxIsCommitted(ctxCell));
+                                            Ok((listRev(nextAcc), endVal))
+                                        },
+                                    }
+                                }
+                            },
                         }
                     },
                 }
@@ -1852,38 +1985,47 @@ def sepEndByUntilVecLoop(
 ): Result (Vec a, endT) ParseFail = {
     let snap = curSave(s);
     let savedCtx = cellGet(ctxCell);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match endP(s) {
         Ok(endVal) -> {
             let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
-            if (nextCommitted) ctxSetCommitted(ctxCell, true) else ();
+            resetBranchErr(ctxCell, nextCommitted);
             Ok((out, endVal))
         },
         Err(endErr) -> {
-            if (ctxIsCommitted(ctxCell)) Err(endErr)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, endErr))
             else {
                 curRestore(s, snap);
-                cellSet(ctxCell, savedCtx);
+                restoreSavedCtxClean(ctxCell, savedCtx);
                 if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
-                let v = p(s)?;
-                let itemCommitted = savedCommitted || ctxIsCommitted(ctxCell);
-                vecPush(out, v);
-                let sepSnap = curSave(s);
-                let savedCtx2 = cellGet(ctxCell);
-                ctxSetCommitted(ctxCell, false);
-                match sep(s) {
-                    Ok(_) -> {
-                        let sepCommitted = itemCommitted || ctxIsCommitted(ctxCell);
-                        sepEndByUntilVecLoop(s, p, sep, endP, out, ctxCell, sepCommitted)
-                    },
-                    Err(sepErr) -> {
-                        if (ctxIsCommitted(ctxCell)) Err(sepErr)
-                        else {
-                            curRestore(s, sepSnap);
-                            cellSet(ctxCell, savedCtx2);
-                            if (itemCommitted) ctxSetCommitted(ctxCell, true) else ();
-                            let endVal = endP(s)?;
-                            Ok((out, endVal))
+                match p(s) {
+                    Err(itemErr) -> Err(ensureErrRecorded(ctxCell, itemErr)),
+                    Ok(v) -> {
+                        let itemCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+                        vecPush(out, v);
+                        let sepSnap = curSave(s);
+                        let savedCtx2 = cellGet(ctxCell);
+                        resetBranchErr(ctxCell, false);
+                        match sep(s) {
+                            Ok(_) -> {
+                                let sepCommitted = itemCommitted || ctxIsCommitted(ctxCell);
+                                sepEndByUntilVecLoop(s, p, sep, endP, out, ctxCell, sepCommitted)
+                            },
+                            Err(sepErr) -> {
+                                if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, sepErr))
+                                else {
+                                    curRestore(s, sepSnap);
+                                    restoreSavedCtxClean(ctxCell, savedCtx2);
+                                    if (itemCommitted) ctxSetCommitted(ctxCell, true) else ();
+                                    match endP(s) {
+                                        Err(endErr2) -> Err(ensureErrRecorded(ctxCell, endErr2)),
+                                        Ok(endVal) -> {
+                                            resetBranchErr(ctxCell, itemCommitted || ctxIsCommitted(ctxCell));
+                                            Ok((out, endVal))
+                                        },
+                                    }
+                                }
+                            },
                         }
                     },
                 }
@@ -1911,28 +2053,30 @@ def foldSepByLoop(
     savedCommitted: Bool
 ): Result b ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match sep(s) {
         Err(e) -> {
-            if (ctxIsCommitted(ctxCell)) Err(e)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, e, savedCommitted);
                 Ok(acc)
             }
         },
         Ok(_) -> {
-            let sepCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+            let sepCut = ctxIsCommitted(ctxCell);
+            let sepCommitted = savedCommitted || sepCut;
+            resetBranchErr(ctxCell, sepCut);
             match p(s) {
                 Ok(v) -> {
                     let nextCommitted = sepCommitted || ctxIsCommitted(ctxCell);
                     foldSepByLoop(s, p, sep, step, step(acc, v), ctxCell, nextCommitted)
                 },
                 Err(e) -> {
-                    if (ctxIsCommitted(ctxCell)) Err(e)
+                    if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
                     else {
                         curRestore(s, snap);
-                        if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                        swallowBranchFail(ctxCell, e, savedCommitted);
                         Ok(acc)
                     }
                 },
@@ -1948,13 +2092,13 @@ pub def foldSepBy(p: Parser s a, sep: Parser s sepT, init: () -> b, step: (b, a)
         let snap = curSave(s);
         let ctxCell = curCtx(s);
         let savedCommitted = ctxIsCommitted(ctxCell);
-        if (savedCommitted) ctxSetCommitted(ctxCell, false) else ();
+        resetBranchErr(ctxCell, false);
         match p(s) {
             Err(e) -> {
-                if (ctxIsCommitted(ctxCell)) Err(e)
+                if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
                 else {
                     curRestore(s, snap);
-                    if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                    swallowBranchFail(ctxCell, e, savedCommitted);
                     Ok(acc0)
                 }
             },
@@ -1997,19 +2141,26 @@ def chainl1Loop(
     savedCommitted: Bool
 ): Result a ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match op(s) {
         Err(e) -> {
-            if (ctxIsCommitted(ctxCell)) Err(e)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, e, savedCommitted);
                 Ok(acc)
             }
         },
         Ok(combine) -> {
-            let rhs = term(s)?;
-            chainl1Loop(s, term, op, combine(acc, rhs), ctxCell, savedCommitted)
+            let opCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+            resetBranchErr(ctxCell, opCommitted);
+            match term(s) {
+                Err(rhsErr) -> Err(ensureErrRecorded(ctxCell, rhsErr)),
+                Ok(rhs) -> {
+                    let nextCommitted = opCommitted || ctxIsCommitted(ctxCell);
+                    chainl1Loop(s, term, op, combine(acc, rhs), ctxCell, nextCommitted)
+                },
+            }
         },
     }
 }
@@ -2017,10 +2168,14 @@ def chainl1Loop(
 /// Left-associative infix chain `term (op term)*` (self-TCO, zero list allocation).
 pub def chainl1(term: Parser s a, op: Parser s ((a, a) -> a)): Parser s a =
     (s: s) -> {
-        let first = term(s)?;
         let ctxCell = curCtx(s);
-        let savedCommitted = ctxIsCommitted(ctxCell);
-        chainl1Loop(s, term, op, first, ctxCell, savedCommitted)
+        match term(s) {
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+            Ok(first) -> {
+                let savedCommitted = ctxIsCommitted(ctxCell);
+                chainl1Loop(s, term, op, first, ctxCell, savedCommitted)
+            },
+        }
     }
 
 def foldRightChain(
@@ -2049,13 +2204,13 @@ def chainr1Collect(
     savedCommitted: Bool
 ): Result a ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match op(s) {
         Err(e) -> {
-            if (ctxIsCommitted(ctxCell)) Err(e)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, e))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, e, savedCommitted);
                 let nOps = vecLen(ops);
                 let lastVal = vecGetOr(vals, nOps, first);
                 let noop: (a, a) -> a = (x, _) -> x;
@@ -2063,10 +2218,17 @@ def chainr1Collect(
             }
         },
         Ok(combine) -> {
-            let rhs = term(s)?;
-            vecPush(ops, combine);
-            vecPush(vals, rhs);
-            chainr1Collect(s, term, op, vals, ops, first, ctxCell, savedCommitted)
+            let opCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+            resetBranchErr(ctxCell, opCommitted);
+            match term(s) {
+                Err(rhsErr) -> Err(ensureErrRecorded(ctxCell, rhsErr)),
+                Ok(rhs) -> {
+                    let nextCommitted = opCommitted || ctxIsCommitted(ctxCell);
+                    vecPush(ops, combine);
+                    vecPush(vals, rhs);
+                    chainr1Collect(s, term, op, vals, ops, first, ctxCell, nextCommitted)
+                },
+            }
         },
     }
 }
@@ -2074,13 +2236,17 @@ def chainr1Collect(
 /// Right-associative infix chain `term (op term)*`.
 pub def chainr1(term: Parser s a, op: Parser s ((a, a) -> a)): Parser s a =
     (s: s) -> {
-        let first = term(s)?;
-        let vals: Vec a = vecNew();
-        let ops: Vec ((a, a) -> a) = vecNew();
-        vecPush(vals, first);
         let ctxCell = curCtx(s);
-        let savedCommitted = ctxIsCommitted(ctxCell);
-        chainr1Collect(s, term, op, vals, ops, first, ctxCell, savedCommitted)
+        match term(s) {
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+            Ok(first) -> {
+                let vals: Vec a = vecNew();
+                let ops: Vec ((a, a) -> a) = vecNew();
+                vecPush(vals, first);
+                let savedCommitted = ctxIsCommitted(ctxCell);
+                chainr1Collect(s, term, op, vals, ops, first, ctxCell, savedCommitted)
+            },
+        }
     }
 
 // ============================================================================
@@ -2104,22 +2270,23 @@ def prattPostfixLoop(
     acc: e
 ): Result e ParseFail = {
     let snap = curSave(s);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match postfixStep(s, acc) {
         Ok(Some(nextAcc)) -> {
-            if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
-            prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, nextAcc)
+            let nextCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+            resetBranchErr(ctxCell, nextCommitted);
+            prattPostfixLoop(s, postfixStep, ctxCell, nextCommitted, nextAcc)
         },
         Ok(None) -> {
             curRestore(s, snap);
-            if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+            resetBranchErr(ctxCell, savedCommitted);
             Ok(acc)
         },
         Err(err) -> {
-            if (ctxIsCommitted(ctxCell)) Err(err)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, err))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, err, savedCommitted);
                 Ok(acc)
             }
         },
@@ -2139,30 +2306,60 @@ def prattInfixLoop(
 ): Result e ParseFail = {
     let snap = curSave(s);
     let savedCtx = cellGet(ctxCell);
-    ctxSetCommitted(ctxCell, false);
+    resetBranchErr(ctxCell, false);
     match infixOp(s) {
         Err(err) -> {
-            if (ctxIsCommitted(ctxCell)) Err(err)
+            if (ctxIsCommitted(ctxCell)) Err(ensureErrRecorded(ctxCell, err))
             else {
                 curRestore(s, snap);
-                if (savedCommitted) ctxSetCommitted(ctxCell, true) else ();
+                swallowBranchFail(ctxCell, err, savedCommitted);
                 Ok(lhs)
             }
         },
         Ok(info) -> {
             if (info.prec < minPrec) {
                 curRestore(s, snap);
-                cellSet(ctxCell, savedCtx);
+                restoreSavedCtxClean(ctxCell, savedCtx);
+                ctxSetCommitted(ctxCell, savedCommitted);
                 Ok(lhs)
             } else {
-                ctxSetCommitted(ctxCell, true);
+                let opCommitted = savedCommitted || ctxIsCommitted(ctxCell);
+                resetBranchErr(ctxCell, false);
                 let nextMin = if (info.rightAssoc) info.prec else info.prec + 1;
-                let rhs0 = prefix(s)?;
-                let rhsPost = prattPostfixLoop(s, postfixStep, ctxCell, true, rhs0)?;
-                let rhs = prattInfixLoop(s, nextMin, prefix, postfixStep, infixOp, combine, ctxCell, true, rhsPost)?;
-                ctxSetCommitted(ctxCell, savedCommitted);
-                let nextLhs = combine(lhs, info.op, rhs);
-                prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, savedCommitted, nextLhs)
+                match prefix(s) {
+                    Err(rhsErr) -> {
+                        let recorded = ensureErrRecorded(ctxCell, rhsErr);
+                        ctxSetCommitted(ctxCell, true);
+                        Err(recorded)
+                    },
+                    Ok(rhs0) -> {
+                        let rhs0Committed = opCommitted || ctxIsCommitted(ctxCell);
+                        resetBranchErr(ctxCell, rhs0Committed);
+                        match prattPostfixLoop(s, postfixStep, ctxCell, rhs0Committed, rhs0) {
+                            Err(postErr) -> {
+                                let recorded = ensureErrRecorded(ctxCell, postErr);
+                                ctxSetCommitted(ctxCell, true);
+                                Err(recorded)
+                            },
+                            Ok(rhsPost) -> {
+                                let rhsPostCommitted = rhs0Committed || ctxIsCommitted(ctxCell);
+                                match prattInfixLoop(s, nextMin, prefix, postfixStep, infixOp, combine, ctxCell, rhsPostCommitted, rhsPost) {
+                                    Err(rhsInfixErr) -> {
+                                        let recorded = ensureErrRecorded(ctxCell, rhsInfixErr);
+                                        ctxSetCommitted(ctxCell, true);
+                                        Err(recorded)
+                                    },
+                                    Ok(rhs) -> {
+                                        let nextCommitted = rhsPostCommitted || ctxIsCommitted(ctxCell);
+                                        resetBranchErr(ctxCell, nextCommitted);
+                                        let nextLhs = combine(lhs, info.op, rhs);
+                                        prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, nextCommitted, nextLhs)
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
             }
         },
     }
@@ -2176,11 +2373,16 @@ def prattRun(
     infixOp: Parser s (InfixInfo op),
     combine: (e, op, e) -> e
 ): Result e ParseFail = {
-    let lhs0 = prefix(s)?;
     let ctxCell = curCtx(s);
-    let savedCommitted = ctxIsCommitted(ctxCell);
-    let lhs = prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, lhs0)?;
-    prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, savedCommitted, lhs)
+    match prefix(s) {
+        Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+        Ok(lhs0) -> {
+            let lhs0Committed = ctxIsCommitted(ctxCell);
+            let lhs = prattPostfixLoop(s, postfixStep, ctxCell, lhs0Committed, lhs0)?;
+            let lhsCommitted = lhs0Committed || ctxIsCommitted(ctxCell);
+            prattInfixLoop(s, minPrec, prefix, postfixStep, infixOp, combine, ctxCell, lhsCommitted, lhs)
+        },
+    }
 }
 
 /// Dynamic Pratt expression parser starting at `minPrec` (useful inside `prefix` for unary operators).
@@ -2216,10 +2418,14 @@ pub def prattPostfix(
     postfixStep: (s, e) -> Result (Option e) ParseFail
 ): Parser s e =
     (s: s) -> {
-        let base = primary(s)?;
         let ctxCell = curCtx(s);
-        let savedCommitted = ctxIsCommitted(ctxCell);
-        prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, base)
+        match primary(s) {
+            Err(e) -> Err(ensureErrRecorded(ctxCell, e)),
+            Ok(base) -> {
+                let savedCommitted = ctxIsCommitted(ctxCell);
+                prattPostfixLoop(s, postfixStep, ctxCell, savedCommitted, base)
+            },
+        }
     }
 
 // ============================================================================
@@ -2234,11 +2440,11 @@ def syncRecoverLoop(s: s, syncUntil: Parser s sync, ctxCell: Cell CursorCtx): Vo
         ctxSetCommitted(ctxCell, false);
         match syncUntil(s) {
             Ok(_) -> {
-                cellSet(ctxCell, savedCtx)
+                restoreSavedCtxClean(ctxCell, savedCtx)
             },
             Err(_) -> {
                 curRestore(s, snap);
-                cellSet(ctxCell, savedCtx);
+                restoreSavedCtxClean(ctxCell, savedCtx);
                 curAdvanceOne(s);
                 syncRecoverLoop(s, syncUntil, ctxCell)
             },
@@ -2255,22 +2461,27 @@ pub def recover(
     fallback: Span -> a
 ): Parser s a =
     (s: s) ->
-    if (curAtEnd(s)) p(s)
-    else {
+    if (curAtEnd(s)) {
+        match p(s) {
+            Ok(v) -> Ok(v),
+            Err(e) -> Err(ensureErrRecorded(curCtx(s), e)),
+        }
+    } else {
         let entrySnap = curSave(s);
         let startOff = curOffset(s);
         match p(s) {
             Ok(v) -> Ok(v),
-            Err(_) -> {
-                let err = finishErrorFor(s);
+            Err(e) -> {
                 let ctxCell = curCtx(s);
+                let _ = ensureErrRecorded(ctxCell, e);
+                let err = finishErrorFor(s);
                 let m = cellGet(ctxCell);
                 let nextDiags = Cons(err, ctxDiagsRev(m));
                 cellSet(ctxCell, CursorCtx {
                     fileId: m.fileId,
                     committed: false,
                     nl: m.nl,
-                    errPos: curOffset(s),
+                    errPos: -1,
                     furthestPos: -1,
                     sourceName: m.sourceName,
                     errExpected: "valid input",
@@ -2345,10 +2556,8 @@ pub def peekNthTok(s: TokCursor t, k: Int): Option (TokEntry t) =
 ///
 /// Ideal for context-sensitive splitting of `>>` into `>` + `>` when closing nested generic types.
 pub def pushToken(s: TokCursor t, entry: TokEntry t): Void = {
-    let ps = cellGet(s.pushed);
-    let baseSts = alignedCursorStamps(s, ps, cellGet(s.pushStamps));
-    cellSet(s.pushStamps, Cons(allocCursorStamp(s), baseSts));
-    cellSet(s.pushed, Cons(entry, ps))
+    cellSet(s.pushStamps, Cons(allocCursorStamp(s), cellGet(s.pushStamps)));
+    cellSet(s.pushed, Cons(entry, cellGet(s.pushed)))
 }
 
 /// Consume and return the next `TokEntry t`, or fail at EOF.

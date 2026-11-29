@@ -1,4 +1,4 @@
-# parsec.gsa (`v0.3.0`)
+# parsec.gsa (`v0.3.1`)
 
 Zero-dependency, Geisha-native, compiler-grade parser combinators for `native`, `wasm32`, `js`, and `ios`.
 
@@ -25,7 +25,7 @@ Add `parsec` to your `geisha.toml`:
 
 ```toml
 [deps]
-parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.3.0" }
+parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.3.1" }
 ```
 
 ## Quick Example (Direct-Style `?` + `pratt` + `recover`)
@@ -80,13 +80,13 @@ def parseLet(s: ByteCursor): Result (String, Int) ParseFail = {
 
 ## Migrating from `v0.2.x` to `v0.3.0`
 
-`v0.3.0` moves all explicit diagnostic spans, lazy token readers, custom EOF offsets, and 64-bit monotonic `pushToken` stamps directly onto their owner values (`CursorCtx`, `TokCursor`, `TokSnap`), eliminating all global mutable state so discarded cursors/closures are immediately collected by GC and `curSave` / `curMoved` remain strictly `O(1)` regardless of parse history.
+`v0.3.x` moves all explicit diagnostic spans, lazy token readers, custom EOF offsets, and 64-bit monotonic `pushToken` stamps directly onto their owner values (`CursorCtx`, `TokCursor`, `TokSnap`), eliminating all global mutable state so discarded cursors/closures are immediately collected by GC and `pushToken` / `curSave` / `curRestore` / `curMoved` execute in strict `O(1)` time regardless of both parse history and current `pushed` stack depth.
 
 - **Unchanged (100% source-compatible)**: `Parser`, `ByteParser`, `TokParser`, the 10-method `Cursor` concept, 4-field `ByteCursor`, `newByteCursor`, `newTokCursor`, `newTokCursorEof`, `newTokCursorLazy`, `parse*`, `parseTokens*`, `tokenize*`, and all combinators / scanners.
 - **Low-level struct & snapshot updates**:
   1. **`CursorCtx` (`aux: CursorAux` + `ctxDiagsRev`)**: `CursorCtx` stays within Geisha's 64-byte register unboxing budget by storing rare explicit span endpoints (`failSpan` / `ctxFailSpan`) and recovered diagnostics in `aux: CursorAux` (`AuxNil` on normal parses). Replace direct `ctx.diagsRev` field reads with `ctxDiagsRev(ctx)` (and use `ctxErrEnd(ctx)` / `ctxFurthestEnd(ctx)` to inspect explicit span endpoints).
-  2. **`TokSnap t` (`curSave` on `TokCursor t`)**: `Cursor (TokCursor t) (TokSnap t)` replaces the raw 3-tuple `(Int, Int, List (TokEntry t))` with the 24-byte unboxed `TokSnap { idx, lastEnd, pushed, stamps }` struct so multiple simultaneously live snapshots at the same span/description remain `O(1)` distinguishable without requiring `Eq t`. Read `tokSnapIdx(snap)`, `tokSnapLastEnd(snap)`, `tokSnapPushed(snap)` (or annotate `let snap: TokSnap T = curSave(c)` before reading `.idx`) instead of tuple destructuring.
-  3. **`TokCursor t` struct literal**: `TokCursor` now owns `eofOff: Int`, `pushStamps: Cell (List Int64)`, `nextStamp: Cell Int64`, and `fetchTok: Option (Int -> TokEntry t)` directly; prefer `newTokCursor`, `newTokCursorEof`, or `newTokCursorLazy` over raw struct literals.
+  2. **`TokSnap t` (`curSave` on `TokCursor t`)**: `Cursor (TokCursor t) (TokSnap t)` replaces the raw 3-tuple `(Int, Int, List (TokEntry t))` with the 24-byte unboxed `TokSnap { idx, lastEnd, pushed, stamps }` struct; each `pushToken` allocates a strictly monotonic 64-bit stamp whose top-of-stack value uniquely identifies the entire immutable tail, so `curSave`, `curRestore`, and `curMoved` are all `O(1)` across any number of simultaneously live snapshots without requiring `Eq t`. Read `tokSnapIdx(snap)`, `tokSnapLastEnd(snap)`, `tokSnapPushed(snap)` (or annotate `let snap: TokSnap T = curSave(c)` before reading `.idx`) instead of tuple destructuring.
+  3. **`TokCursor t` struct literal**: `TokCursor` now owns `eofOff: Int`, `pushStamps: Cell (List Int64)`, `nextStamp: Cell Int64`, and `fetchTok: Option (Int -> TokEntry t)` directly; prefer `newTokCursor`, `newTokCursorEof`, or `newTokCursorLazy` over raw struct literals (if constructing `TokCursor` directly, initialize both `pushed` and `pushStamps` to `Nil` and mutate the pushed stack via `pushToken` / `bumpTok` / `curRestore` so the stamp stack stays paired).
 
 ## Verification
 

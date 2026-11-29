@@ -14,8 +14,8 @@ use std.simd.{
     SimdByteSet, byteSetFromStr, byteSetContains, matchByteSet16, matchByteSet32
 }
 use parsec.core.{
-    Span, ParseFail, ParseError, CursorCtx, Cursor, Parser, TokEntry,
-    newCursorCtx, ctxSetNl, curFailAt,
+    Span, ParseFail, ParseError, CursorAux, AuxNil, AuxState, CursorCtx, Cursor, Parser, TokEntry,
+    newCursorCtx, ctxSetNl, ctxErrEnd, ctxFurthestEnd, ctxDiagsRev, curFailAt,
     describeFoundByte, extractNearByte, finishErrorFor, drainDiags
 }
 
@@ -74,6 +74,58 @@ pub def newByteCursor(src: String, source: String, fileId: Int): ByteCursor = By
     ctx: newCursorCtx(source, fileId),
 }
 
+def makeByteAux(errEnd: Int, furthestEnd: Int, diagsRev: List ParseError): CursorAux =
+    if (errEnd < 0 && furthestEnd < 0) {
+        match diagsRev {
+            Nil -> AuxNil,
+            _ -> AuxState(-1, -1, diagsRev, AuxNil),
+        }
+    } else AuxState(errEnd, furthestEnd, diagsRev, AuxNil)
+
+def byteCandidateBeats(
+    newPos: Int,
+    newHint: String,
+    newEnd: Int,
+    prevPos: Int,
+    prevHint: String,
+    prevEnd: Int
+): Bool =
+    if (newPos < 0) false
+    else if (prevPos < 0 || newPos > prevPos) true
+    else if (newPos < prevPos) false
+    else {
+        let newHasH = strLen(newHint) > 0;
+        let prevHasH = strLen(prevHint) > 0;
+        if (newHasH != prevHasH) newHasH
+        else newEnd >= prevEnd
+    }
+
+def syncBareByteFail(s: ByteCursor, fail: ParseFail): Void = {
+    let ParseFail(rawOff) = fail;
+    let off = if (rawOff < 0) 0 else rawOff;
+    let m = cellGet(s.ctx);
+    if (m.errPos >= 0 && rawOff == m.errPos) ()
+    else {
+        let prevFurthestEnd = ctxFurthestEnd(m);
+        let diagsRev = ctxDiagsRev(m);
+        let updateFurthest = byteCandidateBeats(off, "", -1, m.furthestPos, m.furthestHint, prevFurthestEnd);
+        let nextFe = if (updateFurthest) -1 else prevFurthestEnd;
+        cellSet(s.ctx, CursorCtx {
+            fileId: m.fileId,
+            committed: m.committed,
+            nl: m.nl,
+            errPos: off,
+            furthestPos: if (updateFurthest) off else m.furthestPos,
+            sourceName: m.sourceName,
+            errExpected: "valid input",
+            errHint: "",
+            furthestExpected: if (updateFurthest) "valid input" else m.furthestExpected,
+            furthestHint: if (updateFurthest) "" else m.furthestHint,
+            aux: makeByteAux(-1, nextFe, diagsRev),
+        })
+    }
+}
+
 pub def parseNamed(p: ByteParser a, source: String, src: String): Result a ParseError = {
     let s = newByteCursor(src, source, 0);
     match p(s) {
@@ -84,7 +136,10 @@ pub def parseNamed(p: ByteParser a, source: String, src: String): Result a Parse
                 Err(finishErrorFor(s))
             }
         },
-        Err(_) -> Err(finishErrorFor(s)),
+        Err(e) -> {
+            syncBareByteFail(s, e);
+            Err(finishErrorFor(s))
+        },
     }
 }
 
@@ -97,7 +152,10 @@ pub def parsePartial(p: ByteParser a, src: String): Result (a, Int) ParseError =
     let s = newByteCursor(src, "<input>", 0);
     match p(s) {
         Ok(v) -> Ok((v, cellGet(s.pos))),
-        Err(_) -> Err(finishErrorFor(s)),
+        Err(e) -> {
+            syncBareByteFail(s, e);
+            Err(finishErrorFor(s))
+        },
     }
 }
 
@@ -113,7 +171,8 @@ pub def parseRecovering(p: ByteParser a, source: String, src: String): (Option a
             } else ();
             (Some(v), errs)
         },
-        Err(_) -> {
+        Err(e) -> {
+            syncBareByteFail(s, e);
             let errs = drainDiags(s);
             vecPush(errs, finishErrorFor(s));
             (None, errs)
@@ -762,7 +821,10 @@ def tokenizeLoop(
                     tokenizeLoop(s, tokP, skipTriviaFn, fileId, out)
                 }
             },
-            Err(_) -> Err(finishErrorFor(s)),
+            Err(e) -> {
+                syncBareByteFail(s, e);
+                Err(finishErrorFor(s))
+            },
         }
     }
 }
