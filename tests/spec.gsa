@@ -2,10 +2,9 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.vec.{Vec, vecLen, vecGetOr}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
-use std.str.{intToStr, i64ToStr, strContains, parseInt64, parseFloat}
+use std.str.{intToStr, i64ToStr, floatToStr, strContains, parseInt64, parseFloat}
 use std.char.{isDigitByte, isIdentStartByte}
 use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
-use std.json.{parse as jsonParse, stringify as jsonStringify}
 use parsec.{
     Cursor, Parser, ByteParser, TokParser, ByteCursor, TokEntry, TokSnap, TokCursor,
     Span, Spanned, ParseFail, ParseError, CursorAux, AuxNil, CursorCtx, InfixInfo,
@@ -817,17 +816,15 @@ def main(): Void = {
         Err(_) -> "err",
     });
 
-    // 7. Full nested JSON equivalence against std.json
+    // 7. Full nested JSON AST verification on `parseJsonDoc`
     let sampleJson = "{\"name\":\"geisha\",\"ver\":2,\"ok\":true,\"none\":null,\"arr\":[1,2.5,\"hi\\n\"]}";
     let parsecOut = match parse(parseJsonDoc, sampleJson) {
-        Ok(v) -> jsonStringify(v),
+        Ok(VObj(Cons(("name", VStr("geisha")), Cons(("ver", VInt(n)), Cons(("ok", VBool(true)), Cons(("none", VNull), Cons(("arr", VArr(Cons(VInt(a0), Cons(VFloat(a1), Cons(VStr(a2), Nil))))), Nil))))))) ->
+            "ok:" + i64ToStr(n) + ":" + i64ToStr(a0) + ":" + floatToStr(a1) + ":" + intToStr(strLen(a2)),
+        Ok(_) -> "wrong-ast",
         Err(e) -> "ERR:" + formatParseError(e),
     };
-    let stdOut = match jsonParse(sampleJson) {
-        Ok(v) -> jsonStringify(v),
-        Err(e) -> "ERR:" + e,
-    };
-    assertEqStr("json_equivalence", stdOut, parsecOut);
+    assertEqStr("json_equivalence", "ok:2:1:2.5:3", parsecOut);
 
     // 8. SIMD-accelerated scanners: >64B strings, spans, ByteSet LUTs, and takeUntilByte
     let longInner = "abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_tail_ok";

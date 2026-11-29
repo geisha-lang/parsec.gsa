@@ -4,7 +4,6 @@ use std.buf.{bufNew, bufPushStr, bufToString}
 use std.str.{intToStr, parseInt64}
 use std.char.{isDigitByte, isIdentStartByte}
 use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
-use std.json.{parse as jsonParse}
 use std.bench.{bench, blackBox}
 use std.bits.{trailingZeros, prefixXor}
 use std.simd.{
@@ -275,10 +274,6 @@ def main(): Void = {
     let pArrVec = between(skipByte(91), skipByte(93), sepByVec(quotedString, skipByte(44)));
     let pArrSpanVec = between(skipByte(91), skipByte(93), sepByVec(quotedStringSpan, skipByte(44)));
     let pFltVec = between(skipByte(91), skipByte(93), sepByVec(floatLit, skipByte(44)));
-    let _ = bench("std.json 1000 strs", () -> {
-        let _ = blackBox(jsonParse(blackBox(strArr)));
-        ()
-    });
     let _ = bench("parsec sepBy (List) 1000 strs", () -> {
         let _ = blackBox(parse(pArrList, blackBox(strArr)));
         ()
@@ -291,10 +286,6 @@ def main(): Void = {
         let _ = blackBox(parse(pArrSpanVec, blackBox(strArr)));
         ()
     });
-    let _ = bench("std.json 1000 floats", () -> {
-        let _ = blackBox(jsonParse(blackBox(fltArr)));
-        ()
-    });
     let _ = bench("parsec sepByVec 1000 floats", () -> {
         let _ = blackBox(parse(pFltVec, blackBox(fltArr)));
         ()
@@ -304,10 +295,6 @@ def main(): Void = {
     let jp = buildJsonParser();
     let structSet = byteSetFromStr("{}[]:,");
     let structTape = arrayNewZeroed(strLen(payload));
-    let _ = bench("std.json nested 17.8KB", () -> {
-        let _ = blackBox(jsonParse(blackBox(payload)));
-        ()
-    });
     let _ = bench("parsec JSON nested 17.8KB", () -> {
         let _ = blackBox(parse(jp, blackBox(payload)));
         ()
