@@ -26,14 +26,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang & Wasm32 toolchain (Linux)
+      - name: Install Clang, Wasm32 & Z3 toolchain (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang lld xz-utils curl ca-certificates
+          sudo apt-get install -y clang lld xz-utils curl ca-certificates python3-pip
+          python3 -m pip install --break-system-packages z3-solver || python3 -m pip install z3-solver
+          Z3_SCRIPTS="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts", "posix_user"))')"
+          if [ -x "$Z3_SCRIPTS/z3" ]; then echo "$Z3_SCRIPTS" >> "$GITHUB_PATH"; fi
+          if [ -x "$HOME/.local/bin/z3" ]; then echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
+          export PATH="$Z3_SCRIPTS:$HOME/.local/bin:$PATH"
+          command -v z3
+          z3 --version
 
-      - name: Install LLVM/Wasm32 toolchain (macOS)
+      - name: Install LLVM, Wasm32 & Z3 toolchain (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -42,6 +49,7 @@ jobs:
           brew list llvm >/dev/null 2>&1 || brew install llvm
           brew list lld >/dev/null 2>&1 || brew install lld
           command -v xz >/dev/null 2>&1 || brew install xz
+          command -v z3 >/dev/null 2>&1 || brew install z3
 
       - name: Resolve Geisha compiler commit
         id: geisha-rev
@@ -63,7 +71,10 @@ jobs:
             export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
           fi
           SRC="$(mktemp -d)"
-          git clone --depth 1 https://github.com/geisha-lang/geisha.gsa.git "$SRC"
+          git -C "$SRC" init
+          git -C "$SRC" remote add origin https://github.com/geisha-lang/geisha.gsa.git
+          git -C "$SRC" fetch --depth 1 origin "${{ steps.geisha-rev.outputs.sha }}"
+          git -C "$SRC" checkout --detach FETCH_HEAD
           make -C "$SRC" runtime wasm-runtime stage1 stage2
           mkdir -p "$HOME/.geisha/bin" "$HOME/.geisha/lib"
           cp "$SRC/build/geisha2" "$HOME/.geisha/bin/geisha"
@@ -81,13 +92,16 @@ jobs:
             echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
           fi
 
-      - name: Typecheck, docs, full test suite & Wasm32 smoke build
+      - name: Typecheck, static verify, docs, full test suite & Wasm32 smoke build
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           geisha check
+          geisha verify
+          geisha verify --pkg parsec=src --src-root src tests/spec.gsa
           geisha doc parsec >/dev/null
           geisha test
+          geisha test --release
           cat > /tmp/parsec_wasm_smoke.gsa << 'EOF'
           use std.result.{Ok, Err}
           use parsec.{parse, decInt, skipSymbol, lexeme, value, chainl1}
@@ -101,6 +115,26 @@ jobs:
           }
           def main(): Void = ()
           EOF
-          geisha build --target wasm32 /tmp/parsec_wasm_smoke.gsa -o /tmp/parsec_wasm_smoke.wasm
+          geisha --target wasm32 --pkg parsec=src --src-root src /tmp/parsec_wasm_smoke.gsa -o /tmp/parsec_wasm_smoke.wasm
           test -s /tmp/parsec_wasm_smoke.wasm
+          if command -v node >/dev/null 2>&1; then
+            node -e '
+              const fs = require("fs");
+              const wasm = fs.readFileSync("/tmp/parsec_wasm_smoke.wasm");
+              let mem;
+              const utf8 = (ptr, len) => Buffer.from(mem.buffer, ptr, len).toString("utf8");
+              WebAssembly.instantiate(wasm, {
+                env: {
+                  gs_wasm_write: () => {},
+                  gs_wasm_panic: (p, l) => { throw new Error("wasm panic: " + utf8(p, l)); }
+                }
+              }).then(({ instance }) => {
+                mem = instance.exports.memory;
+                if (typeof instance.exports._start === "function") instance.exports._start();
+                const res = instance.exports.eval_sum();
+                if (res !== 42) throw new Error("expected 42, got " + res);
+                console.log("wasm smoke eval_sum() =", res);
+              }).catch((err) => { console.error(err); process.exit(1); });
+            '
+          fi
           rm -f /tmp/parsec_wasm_smoke.gsa /tmp/parsec_wasm_smoke.wasm
