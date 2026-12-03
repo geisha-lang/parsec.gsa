@@ -1,4 +1,4 @@
-/// Geisha-native parser combinator core & `TokCursor` layer (`parsec.core`, zero `std.simd` dependency).
+/// Sidra-native parser combinator core & `TokCursor` layer (`parsec.core`, zero `std.simd` dependency).
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -171,7 +171,7 @@ pub data TokCursor t {
     },
 }
 
-/// A Geisha-native parser over cursor `s` returning an unboxed `Result a ParseFail`.
+/// A Sidra-native parser over cursor `s` returning an unboxed `Result a ParseFail`.
 pub type Parser s a = s -> Result a ParseFail
 
 /// Parser operating on a `TokCursor t`.
@@ -782,7 +782,7 @@ verified def appendErrorToBuf(buf: StringBuf, err: ParseError): Void = {
     } else ()
 }
 
-/// Format a `ParseError` in Geisha's 1D diagnostic style (`near:`, `line N:`, `hint:`).
+/// Format a `ParseError` in Sidra's 1D diagnostic style (`near:`, `line N:`, `hint:`).
 pub verified def formatParseError(err: ParseError): String = {
     let buf = bufNew();
     appendErrorToBuf(buf, err);
@@ -1144,7 +1144,7 @@ pub verified def parseTokensRecovering(
 }
 
 // ============================================================================
-// Geisha-Native Core Combinators (Unified with Direct-Style `?`)
+// Sidra-Native Core Combinators (Unified with Direct-Style `?`)
 // ============================================================================
 
 /// Succeed immediately without consuming input and return `x`.

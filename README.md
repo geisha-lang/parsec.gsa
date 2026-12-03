@@ -1,19 +1,19 @@
-# parsec.gsa (`v0.3.1`)
+# parsec.sdr (`v0.3.1`)
 
-Zero-dependency, Geisha-native, compiler-grade parser combinators for `native`, `wasm32`, `js`, and `ios`.
+Zero-dependency, Sidra-native, compiler-grade parser combinators for `native`, `wasm32`, `js`, and `ios`.
 
 ## Highlights
 
-- **Geisha-native direct-style `?` unified with combinators**:
+- **Sidra-native direct-style `?` unified with combinators**:
   - `pub type Parser s a = s -> Result a ParseFail` — a transparent function alias over register-unboxed `Result a ParseFail` (`{ i32, a, i32 }`, zero heap allocations on both `Ok` and `Err`).
-  - Write grammar rules as plain Geisha `def` functions using native `?` and ordinary mutual recursion — zero Haskell-style currying operators (`<$>`/`<*>`/`*>`/`<*`/`>>=`) or `MkParser` wrappers — while composing seamlessly with `<|>`, `sepByVec`, `sepEndByVec`, `between`, `delimited`, `opt`, `manyVec`, `pratt`, and `recover`.
+  - Write grammar rules as plain Sidra `def` functions using native `?` and ordinary mutual recursion — zero Haskell-style currying operators (`<$>`/`<*>`/`*>`/`<*`/`>>=`) or `MkParser` wrappers — while composing seamlessly with `<|>`, `sepByVec`, `sepEndByVec`, `between`, `delimited`, `opt`, `manyVec`, `pratt`, and `recover`.
 - **Dual-cursor `Cursor s snap | s -> snap` (`ByteCursor` + `TokCursor t`)**:
   - One combinator set works identically over raw UTF-8/byte buffers (`ByteCursor`) and pre-lexed token arrays (`TokCursor t` via `tokenize` / `tokenizeWith`).
   - Built-in newline-sensitive disambiguation (`hadNewline` / `sameLine` for `f(x)\n(y)`) and snapshot-safe `pushToken` splitting (e.g. splitting `>>` / `>>>` into `>` when closing nested generic types `Map<String, Vec<Option<Int>>>`, including atomic rollback on `backtrack` / `<|>`).
 - **Dynamic Pratt precedence engine**:
   - `pratt` / `prattInfix` / `prattPrec` handle prefix unary ops (`-x`, `!x`), newline-aware postfix chains (`f(args)`, `.field`, `?`), and runtime-queried `1..N` precedence + left/right associativity for custom symbolic operators in a single register tail loop.
-- **Compiler-grade 1D Geisha diagnostics & multi-error `recover`**:
-  - `formatParseError` / `formatParseErrors` emit Geisha's 1D diagnostic format (`file:line:col: error[parse]: ...` + `near:` + `line N:` + `hint:`).
+- **Compiler-grade 1D Sidra diagnostics & multi-error `recover`**:
+  - `formatParseError` / `formatParseErrors` emit Sidra's 1D diagnostic format (`file:line:col: error[parse]: ...` + `near:` + `line N:` + `hint:`).
   - `recover(p, syncUntil, fallback)` + `parseTokensRecovering` / `parseRecovering` synchronize to `;` or declaration boundaries to return both a partial AST and all syntax errors in one pass.
 - **Hardware SIMD & Clinger IEEE-754 fast paths**:
   - `std.simd` 16B/32B `U8x16`/`U8x32` fast paths for `quotedString` / `quotedStringSpan`, `ident` / `identSpan`, `skipSpaces`, `skipTrivia` (whitespace + `//` comments), `takeUntilByte`, and 256-byte `SimdByteSet` LUT scanners (`takeWhileByteSet`, `takeWhileChars`, `takeUntilByteSet`).
@@ -21,16 +21,16 @@ Zero-dependency, Geisha-native, compiler-grade parser combinators for `native`, 
 
 ## Installation
 
-Add `parsec` to your `geisha.toml`:
+Add `parsec` to your `sidra.toml`:
 
 ```toml
 [deps]
-parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.3.1" }
+parsec = { git = "github.com/sidra-lang/parsec.sdr", version = "0.3.1" }
 ```
 
 ## Quick Example (Direct-Style `?` + `pratt` + `recover`)
 
-```geisha
+```sidra
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use parsec.{
@@ -67,7 +67,7 @@ def parseLet(s: ByteCursor): Result (String, Int) ParseFail = {
 }
 ```
 
-## Benchmarks (`geisha bench`, Apple Silicon)
+## Benchmarks (`sidra bench`, Apple Silicon)
 
 | Benchmark | `std.json` (hand-written) | `parsec v0.3` |
 | --- | ---: | ---: |
@@ -84,15 +84,15 @@ def parseLet(s: ByteCursor): Result (String, Int) ParseFail = {
 
 - **Unchanged (100% source-compatible)**: `Parser`, `ByteParser`, `TokParser`, the 10-method `Cursor` concept, 4-field `ByteCursor`, `newByteCursor`, `newTokCursor`, `newTokCursorEof`, `newTokCursorLazy`, `parse*`, `parseTokens*`, `tokenize*`, and all combinators / scanners.
 - **Low-level struct & snapshot updates**:
-  1. **`CursorCtx` (`aux: CursorAux` + `ctxDiagsRev`)**: `CursorCtx` stays within Geisha's 64-byte register unboxing budget by storing rare explicit span endpoints (`failSpan` / `ctxFailSpan`) and recovered diagnostics in `aux: CursorAux` (`AuxNil` on normal parses). Replace direct `ctx.diagsRev` field reads with `ctxDiagsRev(ctx)` (and use `ctxErrEnd(ctx)` / `ctxFurthestEnd(ctx)` to inspect explicit span endpoints).
+  1. **`CursorCtx` (`aux: CursorAux` + `ctxDiagsRev`)**: `CursorCtx` stays within Sidra's 64-byte register unboxing budget by storing rare explicit span endpoints (`failSpan` / `ctxFailSpan`) and recovered diagnostics in `aux: CursorAux` (`AuxNil` on normal parses). Replace direct `ctx.diagsRev` field reads with `ctxDiagsRev(ctx)` (and use `ctxErrEnd(ctx)` / `ctxFurthestEnd(ctx)` to inspect explicit span endpoints).
   2. **`TokSnap t` (`curSave` on `TokCursor t`)**: `Cursor (TokCursor t) (TokSnap t)` replaces the raw 3-tuple `(Int, Int, List (TokEntry t))` with the 24-byte unboxed `TokSnap { idx, lastEnd, pushed, stamps }` struct; each `pushToken` allocates a strictly monotonic 64-bit stamp whose top-of-stack value uniquely identifies the entire immutable tail, so `curSave`, `curRestore`, and `curMoved` are all `O(1)` across any number of simultaneously live snapshots without requiring `Eq t`. Read `tokSnapIdx(snap)`, `tokSnapLastEnd(snap)`, `tokSnapPushed(snap)` (or annotate `let snap: TokSnap T = curSave(c)` before reading `.idx`) instead of tuple destructuring.
   3. **`TokCursor t` struct literal**: `TokCursor` now owns `eofOff: Int`, `pushStamps: Cell (List Int64)`, `nextStamp: Cell Int64`, and `fetchTok: Option (Int -> TokEntry t)` directly; prefer `newTokCursor`, `newTokCursorEof`, or `newTokCursorLazy` over raw struct literals (if constructing `TokCursor` directly, initialize both `pushed` and `pushStamps` to `Nil` and mutate the pushed stack via `pushToken` / `bumpTok` / `curRestore` so the stamp stack stays paired).
 
 ## Verification
 
 ```sh
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha check
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha doc parsec
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha bench
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra doc parsec
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra bench
 ```

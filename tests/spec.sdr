@@ -131,7 +131,7 @@ def parseSExpr(s: ByteCursor): Result SExpr ParseFail = {
 }
 
 // ============================================================================
-// 2. JSON Parser in Pure Geisha v0.2 Style
+// 2. JSON Parser in Pure Sidra v0.2 Style
 // ============================================================================
 
 def scanDigits(src: String, n: Int, i: Int): Int =
@@ -209,7 +209,7 @@ def parseJsonDoc(s: ByteCursor): Result Value ParseFail = {
 }
 
 // ============================================================================
-// 3. Compiler-Grade Mini-Geisha Frontend (`tokenize` + `TokCursor` + `pratt` + `recover`)
+// 3. Compiler-Grade Mini-Sidra Frontend (`tokenize` + `TokCursor` + `pratt` + `recover`)
 // ============================================================================
 
 data MiniTok {
@@ -310,7 +310,7 @@ def lexMiniToken(s: ByteCursor): Result MiniTok ParseFail = {
         else if (sym == "=>") Ok(TkFatArrow)
         else Ok(TkOp(sym))
     } else {
-        byteFail(s, "mini-Geisha token")
+        byteFail(s, "mini-Sidra token")
     }
 }
 
@@ -661,7 +661,7 @@ def prattGateFullPost(s: ByteCursor): Result Int ParseFail =
     pratt(prattGateTerm, prattGatePostStep, prattGatePlainPlus, prattGateCombine)(s)
 
 def main(): Void = {
-    // 1. Geisha-native direct-style `?` rules + combinators + ordinary `def` mutual recursion
+    // 1. Sidra-native direct-style `?` rules + combinators + ordinary `def` mutual recursion
     let bindingsP = (s: ByteCursor) -> {
         skipSpaces(s)?;
         sepEndByVec(parseBinding, skipSymbol(";"))(s)
@@ -699,7 +699,7 @@ def main(): Void = {
         Err(e) -> formatParseError(e),
     });
 
-    // 3. `commit` / `cut`, `withHint`, `near:`, and sharp 1D Geisha diagnostics
+    // 3. `commit` / `cut`, `withHint`, `near:`, and sharp 1D Sidra diagnostics
     let letRule = (s: ByteCursor) -> {
         eatSymbol(s, "let")?;
         commit(s);
@@ -816,9 +816,9 @@ def main(): Void = {
     });
 
     // 7. Full nested JSON AST verification on `parseJsonDoc`
-    let sampleJson = "{\"name\":\"geisha\",\"ver\":2,\"ok\":true,\"none\":null,\"arr\":[1,2.5,\"hi\\n\"]}";
+    let sampleJson = "{\"name\":\"sidra\",\"ver\":2,\"ok\":true,\"none\":null,\"arr\":[1,2.5,\"hi\\n\"]}";
     let parsecOut = match parse(parseJsonDoc, sampleJson) {
-        Ok(VObj(Cons(("name", VStr("geisha")), Cons(("ver", VInt(n)), Cons(("ok", VBool(true)), Cons(("none", VNull), Cons(("arr", VArr(Cons(VInt(a0), Cons(VFloat(a1), Cons(VStr(a2), Nil))))), Nil))))))) ->
+        Ok(VObj(Cons(("name", VStr("sidra")), Cons(("ver", VInt(n)), Cons(("ok", VBool(true)), Cons(("none", VNull), Cons(("arr", VArr(Cons(VInt(a0), Cons(VFloat(a1), Cons(VStr(a2), Nil))))), Nil))))))) ->
             "ok:" + i64ToStr(n) + ":" + i64ToStr(a0) + ":" + floatToStr(a1) + ":" + intToStr(strLen(a2)),
         Ok(_) -> "wrong-ast",
         Err(e) -> "ERR:" + formatParseError(e),
@@ -881,7 +881,7 @@ def main(): Void = {
     assertEqStr("floatLit_reject_dot", "rej", match parse(floatLit, "12.") { Ok(_) -> "ok", Err(_) -> "rej" });
     assertEqStr("floatLit_reject_exp", "rej", match parse(floatLit, "12e+") { Ok(_) -> "ok", Err(_) -> "rej" });
 
-    // 10. Compiler-grade Mini-Geisha suite:
+    // 10. Compiler-grade Mini-Sidra suite:
     //   (a) Triple nested `>>>` generic splitting in `Map<String, Vec<Option<Int>>>`
     //   (b) Speculative generic vs shift/comparison backtracking (`foo < bar >> 1` vs `Vec<Box<Int>>(x)`)
     //   (c) Newline-sensitive postfix call disambiguation (`f(1, 2)\n(3 + 4)` vs `f(1, 2)(3 + 4)`)
@@ -893,11 +893,11 @@ def main(): Void = {
         + "let piped = -obj.calc?(2) + 3 * 2 ^ 3 ^ 1 |> finish\n"
         + "let a = f(1, 2)\n"
         + "(3 + 4)\n";
-    let toksRes = tokenize(lexMiniToken, "//", "demo.gsa", miniSrc);
+    let toksRes = tokenize(lexMiniToken, "//", "demo.sdr", miniSrc);
     match toksRes {
         Err(e) -> assertEqStr("mini_tokenize", "ok", formatParseError(e)),
         Ok(toks) -> {
-            match parseTokens(manyVec(parseMiniDecl), miniSrc, toks, "demo.gsa", describeMiniTok) {
+            match parseTokens(manyVec(parseMiniDecl), miniSrc, toks, "demo.sdr", describeMiniTok) {
                 Err(e) -> assertEqStr("mini_parse", "ok", formatParseError(e)),
                 Ok(decls) -> {
                     assertEqStr("mini_decl_count", "5", intToStr(vecLen(decls)));
@@ -937,10 +937,10 @@ def main(): Void = {
         + "let good1 = 10 + 20;\n"
         + "def badMatch: Int = match x { 0 => 1 };\n"
         + "def goodFn: Int = 7 * 6;\n";
-    match tokenize(lexMiniToken, "//", "broken.gsa", brokenSrc) {
+    match tokenize(lexMiniToken, "//", "broken.sdr", brokenSrc) {
         Err(e) -> assertEqStr("broken_tokenize", "ok", formatParseError(e)),
         Ok(btoks) -> {
-            let (astOpt, errs) = parseTokensRecovering(parseMiniModuleRecovering, brokenSrc, btoks, "broken.gsa", 0, describeMiniTok);
+            let (astOpt, errs) = parseTokensRecovering(parseMiniModuleRecovering, brokenSrc, btoks, "broken.sdr", 0, describeMiniTok);
             assertEqStr("recover_err_count", "2", intToStr(vecLen(errs)));
             match astOpt {
                 None -> assertEqStr("recover_partial_ast", "Some", "None"),
@@ -956,9 +956,9 @@ def main(): Void = {
             assertEqStr(
                 "recover_diag_hints",
                 "hintsOk",
-                if (strContains(formatted, "broken.gsa:1:12: error[parse]: expected expression, found ';'")
+                if (strContains(formatted, "broken.sdr:1:12: error[parse]: expected expression, found ';'")
                     && strContains(formatted, "hint: provide a right-hand side expression after `=`")
-                    && strContains(formatted, "broken.gsa:3:33: error[parse]: expected '->', found '=>'")
+                    && strContains(formatted, "broken.sdr:3:33: error[parse]: expected '->', found '=>'")
                     && strContains(formatted, "near: =>")
                     && strContains(formatted, "hint: match arms use `->`, not `=>`")) "hintsOk"
                 else formatted
@@ -979,10 +979,10 @@ def main(): Void = {
             skipTok(TkRBrace)
         )
     );
-    match tokenize(lexMiniToken, "//", "block.gsa", blockSrc) {
+    match tokenize(lexMiniToken, "//", "block.sdr", blockSrc) {
         Err(e) -> assertEqStr("block_tokenize", "ok", formatParseError(e)),
         Ok(blToks) -> {
-            let (blOpt, blErrs) = parseTokensRecovering(blockRecoverP, blockSrc, blToks, "block.gsa", 0, describeMiniTok);
+            let (blOpt, blErrs) = parseTokensRecovering(blockRecoverP, blockSrc, blToks, "block.sdr", 0, describeMiniTok);
             assertEqStr("block_recover_errs", "1", intToStr(vecLen(blErrs)));
             match blOpt {
                 None -> assertEqStr("block_recover_ast", "Some", "None"),
@@ -1056,7 +1056,7 @@ def main(): Void = {
             assertEqStr("failSpan_near", "-2147483649", e.nearText)
         },
     };
-    match tokenize(lexMiniToken, "//", "split.gsa", "abc") {
+    match tokenize(lexMiniToken, "//", "split.sdr", "abc") {
         Err(e) -> assertEqStr("split_tokenize", "ok", formatParseError(e)),
         Ok(stoks) -> {
             let splitOne = (s: TokCursor MiniTok) -> {
@@ -1081,7 +1081,7 @@ def main(): Void = {
                 let eofSame = sameLine(ok(77), "same line")(s)?;
                 Ok(intToStr(listLenIter(items)) + ":" + intToStr(eofSame))
             };
-            match parseTokens(splitScenario, "abc", stoks, "split.gsa", describeMiniTok) {
+            match parseTokens(splitScenario, "abc", stoks, "split.sdr", describeMiniTok) {
                 Ok(summary) -> assertEqStr("tok_curMoved_and_eof_sameLine", "2:77", summary),
                 Err(e) -> assertEqStr("tok_curMoved_and_eof_sameLine", "2:77", formatParseError(e)),
             }
@@ -1206,7 +1206,7 @@ def main(): Void = {
                 hadNewline: idx > 0,
             }
         },
-        "lazy.gsa",
+        "lazy.sdr",
         1,
         (x: String) -> x
     );
