@@ -132,7 +132,7 @@ jobs:
                 mem = instance.exports.memory;
                 if (typeof instance.exports._start === "function") instance.exports._start();
                 const res = instance.exports.eval_sum();
-                if (res !== 42) throw new Error("expected 42, got " + res);
+                if (Number(res) !== 42) throw new Error("expected 42, got " + res);
                 console.log("wasm smoke eval_sum() =", res);
               }).catch((err) => { console.error(err); process.exit(1); });
             '
