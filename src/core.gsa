@@ -19,7 +19,6 @@ pub data Span {
 
 pub instance Eq Span {
     def (==)(a: Span, b: Span): Bool = a.fileId == b.fileId && a.start == b.start && a.end == b.end
-    def (!=)(a: Span, b: Span): Bool = !(a == b)
 }
 
 /// Construct a `Span` in the default file (`fileId = 0`).
@@ -55,7 +54,6 @@ pub instance Eq ParseFail {
     def (==)(a: ParseFail, b: ParseFail): Bool = match (a, b) {
         (ParseFail(x), ParseFail(y)) -> x == y,
     }
-    def (!=)(a: ParseFail, b: ParseFail): Bool = !(a == b)
 }
 
 /// Rich 1D diagnostic constructed lazily on failure or `recover` synchronization.
@@ -88,7 +86,6 @@ pub instance Eq ParseError {
         && a.nearText == b.nearText
         && a.lineText == b.lineText
         && a.hint == b.hint
-    def (!=)(a: ParseError, b: ParseError): Bool = !(a == b)
 }
 
 /// Immutable auxiliary diagnostic chain owned by `CursorCtx` (`AuxNil` singleton on normal parses).
@@ -657,7 +654,7 @@ verified def findLineStartLoop(src: String, offset: Int, i: Int, line: Int, line
         let p = cellGet(posCell);
         if (strByteAt(src, p) == 10) {
             let curLine = cellGet(lineCell);
-            let nextLine = if (curLine < 2147483647) curLine + 1 else 2147483647;
+            let nextLine = if (curLine < 2147483647) curLine + 1 else curLine;
             cellSet(lineCell, nextLine);
             cellSet(startCell, p + 1);
             cellSet(posCell, p + 1)

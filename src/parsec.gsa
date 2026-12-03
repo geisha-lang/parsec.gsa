@@ -4,5 +4,5 @@
 /// - `parsec.core`: Zero-SIMD generic combinators, `pratt`, `recover`, `Span`, & `TokCursor t`
 /// - `parsec.byte`: `ByteCursor`, Clinger IEEE-754 `floatLit`, `tokenize`, & `std.simd` scanners
 
-pub open parsec.core
-pub open parsec.byte
+pub use parsec.core.*
+pub use parsec.byte.*
