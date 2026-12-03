@@ -26,7 +26,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang, Wasm32 & Z3 toolchain (Linux)
+      - name: Install Clang & Z3 toolchain (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
@@ -40,14 +40,13 @@ jobs:
           command -v z3
           z3 --version
 
-      - name: Install LLVM, Wasm32 & Z3 toolchain (macOS)
+      - name: Install LLVM & Z3 toolchain (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew list llvm >/dev/null 2>&1 || brew install llvm
-          brew list lld >/dev/null 2>&1 || brew install lld
           command -v xz >/dev/null 2>&1 || brew install xz
           command -v z3 >/dev/null 2>&1 || brew install z3
 
@@ -62,24 +61,23 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.geisha
-          key: geisha-parsec-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.geisha-rev.outputs.sha }}
+          key: geisha-parsec-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.geisha-rev.outputs.sha }}
 
       - name: Build Geisha toolchain (on cache miss)
         if: steps.cache-geisha.outputs.cache-hit != 'true'
         run: |
           if [ -d /opt/homebrew/opt/llvm/bin ]; then
-            export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
+            export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
           fi
           SRC="$(mktemp -d)"
           git -C "$SRC" init
           git -C "$SRC" remote add origin https://github.com/geisha-lang/geisha.gsa.git
           git -C "$SRC" fetch --depth 1 origin "${{ steps.geisha-rev.outputs.sha }}"
           git -C "$SRC" checkout --detach FETCH_HEAD
-          make -C "$SRC" runtime wasm-runtime stage1 stage2
+          make -C "$SRC" runtime stage1 stage2
           mkdir -p "$HOME/.geisha/bin" "$HOME/.geisha/lib"
           cp "$SRC/build/geisha2" "$HOME/.geisha/bin/geisha"
           cp "$SRC/build/libgeisha_runtime.a" "$HOME/.geisha/lib/libgeisha_runtime.a"
-          cp "$SRC/build/wasm_rt.o" "$HOME/.geisha/lib/wasm_rt.o"
           rm -rf "$SRC"
 
       - name: Add Geisha & LLVM to PATH
@@ -88,11 +86,8 @@ jobs:
           if [ -d /opt/homebrew/opt/llvm/bin ]; then
             echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
           fi
-          if [ -d /opt/homebrew/opt/lld/bin ]; then
-            echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
-          fi
 
-      - name: Typecheck, static verify, docs, full test suite & Wasm32 smoke build
+      - name: Typecheck, static verify, docs, full test suite & WasmGC smoke build
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
@@ -115,26 +110,15 @@ jobs:
           }
           def main(): Void = ()
           EOF
-          geisha --target wasm32 --pkg parsec=src --src-root src /tmp/parsec_wasm_smoke.gsa -o /tmp/parsec_wasm_smoke.wasm
+          geisha --target wasm-gc --pkg parsec=src --src-root src /tmp/parsec_wasm_smoke.gsa -o /tmp/parsec_wasm_smoke.wasm
           test -s /tmp/parsec_wasm_smoke.wasm
+          test -s /tmp/parsec_wasm_smoke.mjs
           if command -v node >/dev/null 2>&1; then
-            node -e '
-              const fs = require("fs");
-              const wasm = fs.readFileSync("/tmp/parsec_wasm_smoke.wasm");
-              let mem;
-              const utf8 = (ptr, len) => Buffer.from(mem.buffer, ptr, len).toString("utf8");
-              WebAssembly.instantiate(wasm, {
-                env: {
-                  gs_wasm_write: () => {},
-                  gs_wasm_panic: (p, l) => { throw new Error("wasm panic: " + utf8(p, l)); }
-                }
-              }).then(({ instance }) => {
-                mem = instance.exports.memory;
-                if (typeof instance.exports._start === "function") instance.exports._start();
-                const res = instance.exports.eval_sum();
-                if (Number(res) !== 42) throw new Error("expected 42, got " + res);
-                console.log("wasm smoke eval_sum() =", res);
-              }).catch((err) => { console.error(err); process.exit(1); });
+            node --input-type=module -e '
+              import { eval_sum } from "/tmp/parsec_wasm_smoke.mjs";
+              const res = eval_sum();
+              if (res !== 42n) throw new Error("expected 42n, got " + res);
+              console.log("wasm-gc smoke eval_sum() =", res);
             '
           fi
-          rm -f /tmp/parsec_wasm_smoke.gsa /tmp/parsec_wasm_smoke.wasm
+          rm -f /tmp/parsec_wasm_smoke.gsa /tmp/parsec_wasm_smoke.wasm /tmp/parsec_wasm_smoke.mjs /tmp/parsec_wasm_smoke.d.ts

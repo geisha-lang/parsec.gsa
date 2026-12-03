@@ -1199,8 +1199,8 @@ verified def scanIdentSimdLoop(src: String, len: Int, bit5: U8x16, cur: Int): In
         while (len >= 16 && cellGet(posCell) <= len - 16) {
             let p = cellGet(posCell);
             let v: U8x16 = simdLoadStr(src, p);
-            let lower = (v | bit5) - 97;
-            let digit = v - 48;
+            let lower = (v | bit5) - splat(97);
+            let digit = v - splat(48);
             let stop = ~((lower <~ 26) | (digit <~ 10) | (v ==~ '_'));
             if (reduceBitOr(maskRaw(stop)) != 0) {
                 let hit = p + firstTrue(stop);
