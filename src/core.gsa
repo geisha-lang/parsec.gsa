@@ -654,7 +654,7 @@ verified def findLineStartLoop(src: String, offset: Int, i: Int, line: Int, line
         let p = cellGet(posCell);
         if (strByteAt(src, p) == 10) {
             let curLine = cellGet(lineCell);
-            let nextLine = if (curLine < 2147483647) curLine + 1 else 2147483647;
+            let nextLine = if (curLine < 2147483647) curLine + 1 else curLine;
             cellSet(lineCell, nextLine);
             cellSet(startCell, p + 1);
             cellSet(posCell, p + 1)
