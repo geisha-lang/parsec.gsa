@@ -255,7 +255,6 @@ instance Eq MiniTok {
         (TkOp(x), TkOp(y)) -> x == y,
         _ -> false,
     }
-    def (!=)(a: MiniTok, b: MiniTok): Bool = !(a == b)
 }
 
 def describeMiniTok(tk: MiniTok): String = match tk {
